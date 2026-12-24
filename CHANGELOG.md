@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-24
+
 ### Changed
 
 - **Let the browser load the image natively.** `<Pixel>` no longer downloads every format of every image through `new Image()` before it shows one. The `<img>` is in the page from the first render, the browser requests one format (Firefox may also request the `mimeType` format after the image has been removed or replaced), and native lazy loading works: an image far outside the viewport is not requested until it comes near. (`src/components/Pixel.tsx`)
