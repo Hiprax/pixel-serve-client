@@ -19,7 +19,7 @@
       "node",
       "vitest/globals",
       "vitest/importMeta",
-      "@testing-library/jest-dom"
+      "@testing-library/jest-dom/vitest"
     ],
     "forceConsistentCasingInFileNames": true,
     "ignoreDeprecations": "6.0"

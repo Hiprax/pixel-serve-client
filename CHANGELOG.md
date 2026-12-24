@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Changed
+
+- **Let the browser load the image natively.** `<Pixel>` no longer downloads every format of every image through `new Image()` before it shows one. The `<img>` is in the page from the first render, the browser requests one format (Firefox may also request the `mimeType` format after the image has been removed or replaced), and native lazy loading works: an image far outside the viewport is not requested until it comes near. (`src/components/Pixel.tsx`)
+- **Make the `<img>` its own skeleton.** While it loads it shimmers in its final box with your `className` and `style`. Until it has loaded, the shimmer normally replaces a background or an animation from your class, and the text colour is transparent to hide the alt text. Parts of the picture show as they arrive. Your corners show from the start too, unless their rule sits in a CSS `@layer`: then the skeleton's own corners win until the image has loaded. Only `background` mode still renders a separate skeleton element. The shimmer takes its size from `width` and `height` or from your CSS; a side that has neither may have no extent until the image loads, where the old skeleton filled its container. (`src/components/Pixel.tsx`, `src/components/Skeleton.tsx`)
+- **Mount a new `<img>` when a URL changes.** With `eagerLoad`, the old picture is therefore no longer kept on screen while the next one loads. A change that leaves every URL the same now keeps the loaded image, without a new skeleton. (`src/components/Pixel.tsx`)
+- **Shrink the bundle from 67 KB to 22 KB** (48 KB to 14 KB gzipped). Only the JPG and PNG placeholders are still embedded; `dist/assets/` keeps all six files. (`src/components/Pixel.tsx`)
+- **Stop the skeleton's shimmer for users who prefer reduced motion.** Under `prefers-reduced-motion: reduce` the skeleton keeps its shape and colours but no longer moves. (`src/components/Skeleton.tsx`)
+
+### Fixed
+
+- **Let React server components render `<Pixel>` and `<Skeleton>`.** They failed with an error such as `useState is not a function` unless the file that imported them started with `"use client"`. The components are now in a file of their own with that directive, `dist/client.*`, which `dist/index.*` imports. The helpers stay outside it, so server code can call them as before. (`src/client.ts`, `src/index.ts`, `tsup.config.ts`)
+- **Call `onError` once, when the last format has failed.** It never ran when every format failed before the first display, and with `eagerLoad` it already ran for the first failing format. (`src/components/Pixel.tsx`)
+- **Let `eagerLoad` recover from one failing format.** The next format is tried before the placeholder is shown. (`src/components/Pixel.tsx`)
+- **Show the placeholder when a `srcSet` you pass fails.** The failing `srcSet` used to stay on the `<img>`, win over the placeholder and leave a broken image. (`src/components/Pixel.tsx`)
+- **Size the `background` skeleton like its image.** It took `width` and `height` in pixels although the image fills its parent, so a wide image made the page scroll sideways while it loaded. (`src/components/Pixel.tsx`)
+- **Keep your content visible while a `background` image loads.** The skeleton covered content without a `position`, such as a plain heading. Like the image, it now lies behind the content. (`src/components/Pixel.tsx`)
+- **Round `width`, `height` and `quality` in the generated URLs.** The server accepts whole numbers only, so a computed value such as `width={1000 / 3}` always returned the placeholder. The `<img>` keeps the exact value in its style and attributes. `buildPixelUrl` and `buildPixelSources` change too. (`src/functions.ts`)
+- **Forward `crossOrigin=""`.** The empty value is valid and means `"anonymous"`, but it was dropped, so the image loaded without CORS. (`src/components/Pixel.tsx`)
+- **Correct what the security policy says about `fallbackSrc`.** It is sent to the backend in place of `src`; only with `direct` is it rendered as it is. (`SECURITY.md`)
+
 ## [1.3.0] - 2026-07-03
 
 ### Changed

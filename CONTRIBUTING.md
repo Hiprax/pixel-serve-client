@@ -17,10 +17,12 @@ Maintainers may close issues and PRs that violate these expectations.
 pixel-serve-client/
 ├── src/                    # Source (TypeScript + React, strict mode)
 │   ├── components/         # Pixel, Skeleton
-│   ├── assets/             # Bundled fallback images (data URLs at build time)
+│   ├── assets/             # Fallback images (JPG and PNG become data URLs in the bundle)
+│   ├── client.ts           # Exports the components, behind "use client"
 │   ├── functions.ts        # buildPixelUrl, buildPixelSources, getMimeType
+│   ├── index.ts            # Public entry point: the components and the helpers
 │   └── types.ts            # PixelProps, PixelFormat, etc.
-├── dist/                   # Build output (committed only at release)
+├── dist/                   # Build output (git-ignored)
 ├── coverage/               # Vitest coverage reports (git-ignored)
 ├── CHANGELOG.md            # Dated entries per release
 ├── README.md               # User-facing documentation
@@ -32,10 +34,12 @@ pixel-serve-client/
 
 ### Prerequisites
 
-- **Node.js >= 20** for the build/test toolchain (Vitest 4, ESLint 10, and
-  jsdom 29 require Node 20+). Node 18 reached end-of-life on 2025-04-30.
+- **Node.js 20.19+, 22.13+ or 24+** to run the lint and test tools (ESLint 10,
+  Vite 8 and jsdom 29 need it). The published package supports Node.js 20 and
+  newer.
 - The bundled component itself runs in any browser that supports `<picture>`
-  and the listed image formats — Node only matters for development.
+  and the listed image formats. Node only matters for development and for
+  server rendering.
 
 ### Setup
 
@@ -57,20 +61,17 @@ npm run build          # tsup → dist/ (data-URL bundled assets)
 
 ### Pre-Submit Checklist
 
-Before opening a PR, run the full suite. Every check must pass:
+Before opening a PR, run every check that CI runs. All must pass:
 
 ```bash
-npm run build
-npm test
-npm run lint
-npm run type-check
+npm run verify         # build, check-types-pack, type-check, lint, format, test
 ```
 
 `npm test` runs Vitest with coverage and enforces the thresholds below.
 
 ## Coverage Expectations
 
-`vitest.config.ts` enforces hard thresholds on every run:
+`vitest.config.mts` enforces hard thresholds on every `npm test`:
 
 | Metric     | Threshold |
 | ---------- | --------- |
@@ -81,8 +82,9 @@ npm run type-check
 
 A PR that drops coverage below these thresholds will not pass CI. When you
 add a code path, add at least one test that exercises it. The
-`Pixel.test.tsx` suite covers rendering, preload behavior, SSR safety, and
-edge cases like StrictMode double-mount — please keep that coverage intact.
+`Pixel.test.tsx` suite covers rendering, native loading and fallback, SSR
+safety, and edge cases like StrictMode double-mount — please keep that coverage
+intact.
 
 ## Code Style
 
@@ -93,8 +95,15 @@ edge cases like StrictMode double-mount — please keep that coverage intact.
 - **No new runtime dependencies.** React is a peer dependency; the published
   bundle currently has zero `dependencies`. Adding any runtime dep needs a
   strong justification.
-- **SSR safety.** Guard against `window`, `document`, and `Image` access; the
-  package must import cleanly in a Node SSR environment.
+- **SSR safety.** Do not touch `window` or `document` during rendering; the
+  package must import and render cleanly in a Node SSR environment.
+- **`"use client"` belongs in `src/client.ts` only.** React server components need it
+  on the components, and server code has to be able to call the helpers. The build
+  therefore writes `client` and `index` as separate files (`tsup.config.ts`). It
+  fails if `client` lost the directive, or if `index` has it or imports React.
+- **Native loading.** The rendered `<img>` does the loading. Do not create
+  `Image` objects: they download formats the browser would never request and
+  defeat lazy loading.
 - **React.memo on `Pixel`** is intentional. Don't reach into the
   implementation in a way that breaks referential stability of the rendered
   output.
@@ -108,10 +117,10 @@ There is no strict Conventional Commits enforcement, but commits should be
 self-contained and have a meaningful subject line. Prefer:
 
 ```
-pixel: cancel in-flight preload after unmount
+pixel: offer the next format when one fails
 
-Replaced the long-lived `useRef` mount flag with a local `cancelled` flag
-scoped per effect run so StrictMode double-mount cannot flash a stale src.
+A failing AVIF ended in the placeholder although WebP and JPEG were fine. Drop
+only the source that failed, so that the browser goes on to the next one.
 ```
 
 over
@@ -124,11 +133,10 @@ fix bug
 
 Before opening the PR, please confirm:
 
-- [ ] All four `npm run` checks pass locally (`build`, `test`, `lint`,
-      `type-check`).
+- [ ] `npm run verify` passes locally.
 - [ ] Coverage thresholds are still met (Vitest will fail the run otherwise).
-- [ ] `CHANGELOG.md` has a new dated entry summarising the change with
-      affected file paths.
+- [ ] `CHANGELOG.md` has a new entry under `[Unreleased]` summarising the
+      change with affected file paths.
 - [ ] `README.md` is updated for any user-facing change (new prop, new
       behavior, new helper).
 - [ ] New tests cover both the happy path and at least one failure path.
@@ -167,15 +175,20 @@ with:
 
 ## Releasing (Maintainers Only)
 
-1. Land all PRs targeting the release.
-2. Confirm `CHANGELOG.md` has an entry for the new version.
-3. Bump `package.json` via `npm version patch|minor|major` (this creates a
-   git tag).
-4. Run the full pre-submit checklist one more time.
-5. `npm publish` against the public registry.
-6. Push tags: `git push --follow-tags`.
-7. Publish the corresponding GitHub release with the changelog entry pasted
-   into the body.
+1. Land all PRs targeting the release and confirm that `[Unreleased]` in
+   `CHANGELOG.md` describes them.
+2. Run `npm run sync`, then `npm run release:prepare -- patch|minor|major`. It
+   runs every check, bumps `package.json`, dates the `[Unreleased]` section,
+   commits on `release/vX.Y.Z` and pushes the branch. Do not run `npm version`
+   or bump by hand first: the script needs a clean, pushed `main`, and it bumps
+   again, which skips a version.
+3. On that branch, set the package's own two `version` fields in
+   `package-lock.json` to the new version and push the commit. The script does
+   not update them.
+4. Open the PR, wait for CI and merge it.
+5. Run `npm run sync`, then `npm run release:tag`. The pushed `vX.Y.Z` tag starts
+   the release workflow, which runs the checks again, publishes to npm and
+   creates the GitHub release from the changelog.
 
 ## Thank You
 

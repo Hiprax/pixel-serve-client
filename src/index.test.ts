@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import * as client from "./client";
+import * as entry from "./index";
 import PixelDefault, { Pixel, Skeleton } from "./index";
 
 describe("index exports", () => {
@@ -20,5 +22,22 @@ describe("index exports", () => {
 
   it("does not disturb the existing named Skeleton export", () => {
     expect(Skeleton).toBeDefined();
+  });
+
+  it("exports exactly the documented names, and no internal helper", () => {
+    expect(Object.keys(entry).sort()).toEqual([
+      "Pixel",
+      "Skeleton",
+      "buildPixelSources",
+      "buildPixelUrl",
+      "default",
+      "getMimeType",
+    ]);
+  });
+
+  it("keeps the helpers callable in React server code: only the components are client code", () => {
+    // React server code gets a reference that throws when called in place of
+    // everything that comes from the file with "use client".
+    expect(Object.keys(client).sort()).toEqual(["Pixel", "Skeleton"]);
   });
 });

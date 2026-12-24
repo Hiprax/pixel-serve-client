@@ -23,11 +23,14 @@ const buildParams = ({
   type = "normal",
 }: SrcGeneratorOptions): string => {
   const params = new URLSearchParams();
-  if (width !== undefined && width !== null) params.set("width", String(width));
+  // The server accepts whole numbers only: a computed value such as 1000 / 3
+  // would come back as the placeholder.
+  if (width !== undefined && width !== null)
+    params.set("width", String(Math.round(width)));
   if (height !== undefined && height !== null)
-    params.set("height", String(height));
+    params.set("height", String(Math.round(height)));
   if (quality !== undefined && quality !== null)
-    params.set("quality", String(quality));
+    params.set("quality", String(Math.round(quality)));
   if (format) params.set("format", format);
   params.set("src", src);
   params.set("folder", folder === "private" ? "private" : "public");

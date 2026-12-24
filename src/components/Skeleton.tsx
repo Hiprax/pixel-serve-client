@@ -10,7 +10,21 @@ type SkeletonProps = {
 
 const styleTagId = "pixel-serve-skeleton-style";
 
-const ensureStyles = (): void => {
+const skeletonClassName = "pixel-serve-skeleton";
+
+/**
+ * Class names for an element that is its own skeleton. The circle is a class
+ * and not an inline `border-radius`, because React clears a caller's
+ * per-corner longhands when it removes an inline shorthand. The radius rules
+ * have no specificity (`:where`), so the caller's own class keeps its corners
+ * while the image loads. Rules inside a caller's `@layer` still lose to them.
+ */
+export const getSkeletonClassName = (isCircle: boolean): string =>
+  isCircle
+    ? `${skeletonClassName} ${skeletonClassName}-circle`
+    : skeletonClassName;
+
+export const ensureStyles = (): void => {
   if (typeof document === "undefined") return;
   if (document.getElementById(styleTagId)) return;
   const style = document.createElement("style");
@@ -24,7 +38,11 @@ const ensureStyles = (): void => {
       background: linear-gradient(90deg, #eee 25%, #ddd 50%, #eee 75%);
       background-size: 200% 100%;
       animation: pixelServeShimmer 1.5s infinite linear;
-      border-radius: 4px;
+    }
+    :where(.pixel-serve-skeleton) { border-radius: 4px; }
+    :where(.pixel-serve-skeleton-circle) { border-radius: 50%; }
+    @media (prefers-reduced-motion: reduce) {
+      .pixel-serve-skeleton { animation: none; }
     }
   `;
   document.head.appendChild(style);
@@ -52,7 +70,7 @@ const Skeleton: FC<SkeletonProps> = ({
 
   return (
     <div
-      className={`pixel-serve-skeleton${className ? ` ${className}` : ""}`}
+      className={`${skeletonClassName}${className ? ` ${className}` : ""}`}
       style={style}
       role="presentation"
       aria-hidden="true"

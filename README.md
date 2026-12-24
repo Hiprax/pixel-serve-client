@@ -13,16 +13,17 @@
 
 ## Features
 
-- 🖼️ **Multi-format sources**: Automatic AVIF, WebP, JPEG/PNG srcset generation
-- ⚡ **Lazy loading & placeholders**: Lightweight skeleton loader with graceful fallbacks
-- 🔒 **SSR-safe**: Guards against `window`/`Image` access on the server
+- 🖼️ **Multi-format sources**: Offers AVIF, WebP and JPEG (or PNG and others); the browser requests one of them
+- ⚡ **Native lazy loading**: An image is requested when it comes near the viewport and shimmers until it has loaded
+- 🛟 **Graceful fallbacks**: A failing format is replaced by the next one, and the last one by a bundled placeholder
+- 🔒 **SSR-safe**: The server HTML already contains the image and its sources; React server components can render it too
 - 📦 **Typed helpers**: `buildPixelUrl`, `buildPixelSources`, `getMimeType` exports for custom use
 - 🎨 **Customizable**: Background mode, avatars, direct/raw mode, and private/public folders
 - ♻️ **Dual builds**: Works in both ESM and CommonJS environments
 
 ## Installation
 
-Requires **Node.js 20 or newer** for the build/test tooling (Node 18 reached end-of-life on 2025-04-30; Vitest 4, ESLint 10, and jsdom 29 in the toolchain now require Node 20+). The bundled component itself runs in any browser that supports `<picture>` and the listed image formats.
+Requires **Node.js 20 or newer** to install and to render on a server. The component itself runs in any browser that supports `<picture>` and the listed image formats. To work on this package you need Node.js 20.19+, 22.13+ or 24+, see [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ```bash
 npm install pixel-serve-client
@@ -91,36 +92,42 @@ const App = () => (
 | ------------------ | ----------------------- | --------------------- | --------------------------------------------------- |
 | `src`              | `string`                | **required**          | Image path or URL (sent to backend unless `direct`) |
 | `alt`              | `string`                | `"image"`             | Alt text for accessibility                          |
-| `width`            | `number`                | `undefined`           | Target width in pixels                              |
-| `height`           | `number`                | `undefined`           | Target height in pixels                             |
-| `quality`          | `number`                | `undefined`           | Quality forwarded to backend (1-100)                |
+| `width`            | `number`                | `undefined`           | Target width in pixels (rounded in the URL)         |
+| `height`           | `number`                | `undefined`           | Target height in pixels (rounded in the URL)        |
+| `quality`          | `number`                | `undefined`           | Quality for the backend (1-100, rounded in the URL) |
 | `backendUrl`       | `string`                | `/api/v1/pixel/serve` | Pixel Serve endpoint                                |
 | `avif`             | `boolean`               | `true`                | Generate AVIF source                                |
 | `webp`             | `boolean`               | `true`                | Generate WebP source                                |
 | `mimeType`         | `PixelFormat`           | `"jpeg"`              | Primary format when not `direct`                    |
 | `direct`           | `boolean`               | `false`               | If true, use `src` verbatim without format variants |
 | `lazy`             | `boolean`               | `true`                | Enable native lazy loading                          |
-| `loader`           | `boolean`               | `true`                | Show skeleton until images resolve                  |
-| `eagerLoad`        | `boolean`               | `false`               | Skip preload chain; render `<picture>` immediately and rely on native `onError` |
+| `loader`           | `boolean`               | `true`                | Show a skeleton while the image loads               |
+| `eagerLoad`        | `boolean`               | `false`               | Show no skeleton, whatever `loader` says            |
 | `background`       | `boolean`               | `false`               | Apply background-fit styling                        |
 | `folder`           | `'public' \| 'private'` | `"public"`            | Matches server expectation                          |
 | `type`             | `'normal' \| 'avatar'`  | `"normal"`            | Chooses avatar vs image fallbacks                   |
 | `userId`           | `string`                | `undefined`           | User ID for private folder access                   |
-| `fallbackSrc`      | `string`                | `undefined`           | Override source for fallback                        |
+| `fallbackSrc`      | `string`                | `undefined`           | Used instead of `src` for every generated URL       |
 | `dynamicDimension` | `boolean`               | `false`               | Don't apply fixed width/height styles               |
 | `className`        | `string`                | `undefined`           | CSS class applied to the rendered `<img>`            |
 | `style`            | `CSSProperties`         | `undefined`           | Inline styles applied to the rendered `<img>`        |
 
 All standard `<img>` props (except `src` and `children`) are also supported and forwarded.
 
-> **`onError` composition.** A caller-supplied `onError` does not replace the
-> component's built-in graceful-fallback behavior — both run. The internal
-> handler always swaps in the bundled placeholder first, then your `onError`
-> fires with the same event. This holds for every render path (`direct`,
-> single-source, and the `<picture>` multi-source case), so the
-> graceful-fallback guarantee cannot be silently disabled by passing your own
-> handler. The same applies to `loading`: pass it explicitly to override the
-> `lazy`-derived default; omit it to keep the default behavior.
+> **`onError` runs once, on the final failure.** When one format fails, the
+> component offers the browser the next one and does not call your `onError`.
+> When the last one fails, it shows the bundled placeholder and calls your
+> `onError` once. Your handler never replaces this fallback, in any mode.
+> `onLoad` also runs when the placeholder has loaded, after `onError`. With
+> `direct` and an empty or missing `src` (and no `srcSet`), the placeholder
+> appears without an `onError`, because nothing was requested.
+>
+> Pixel Serve Server answers a missing or invalid image with a placeholder of its
+> own and status 200. For the browser that is a loaded image: `onLoad` runs,
+> `onError` does not.
+
+> **`loading` overrides `lazy`.** Pass `loading` explicitly to choose the value
+> yourself; omit it to get the one derived from `lazy`.
 
 > **`className`/`style` apply once.** Whether the component renders a single
 > `<img>` (`direct` mode or a single format source) or a multi-source
@@ -160,68 +167,74 @@ All standard `<img>` props (except `src` and `children`) are also supported and 
 ### Background Image
 
 ```tsx
-<div style={{ position: "relative", height: "400px" }}>
+<div style={{ position: "relative", isolation: "isolate", height: "400px" }}>
   <Pixel src="/banners/hero.jpg" background width={1920} height={400} />
   <h1>Welcome!</h1>
 </div>
 ```
+
+Give the parent `position: relative` and a height: the image fills it and lies
+behind its content. Here `width` and `height` only set the size you request.
+`isolation: isolate` keeps the image in front of the background of the parent and
+of the elements around it.
 
 ### Direct/Raw Mode
 
 Skip the Pixel Serve backend and use the image URL directly:
 
 ```tsx
-<Pixel src="https://cdn.example.com/image.png" direct alt="External image" />
+<Pixel
+  src="https://cdn.example.com/image.png"
+  direct
+  alt="External image"
+  width={400}
+  height={300}
+/>
 ```
 
 ### Disable Modern Formats
 
 ```tsx
-<Pixel src="/legacy.jpg" avif={false} webp={false} mimeType="jpeg" />
+<Pixel
+  src="/legacy.jpg"
+  avif={false}
+  webp={false}
+  mimeType="jpeg"
+  width={400}
+  height={300}
+/>
 ```
 
-### Eager Load (skip preload chain)
+### Eager Load (no skeleton)
 
-By default the component preloads each candidate format via `new Image()` and
-swaps in the bundled fallback only for formats that fail. When `eagerLoad` is
-true, the preload chain is bypassed entirely: `<picture>` is rendered
-immediately with the constructed sources and the native `<img onError>`
-handler triggers the bundled placeholder fallback. Use this when you want
-the browser to drive loading directly and you do not need per-format
-success detection (the fallback only fires when the **final** `<img>`
-fails, not the intermediate AVIF/WebP sources).
+`eagerLoad` shows no skeleton while the image loads. It does the same as
+`loader={false}`, and it wins over `loader`. Everything else stays as it is: the
+browser picks a format, a failing one is replaced by the next, and the bundled
+placeholder appears when the last one fails.
+
+It does **not** make the browser request the image earlier. `lazy` and `loading`
+decide that. An image at the top of the page usually needs `lazy={false}` too:
 
 ```tsx
 <Pixel
-  src="/uploads/photo.jpg"
-  width={800}
+  src="/banners/hero.jpg"
+  width={1200}
   height={600}
   eagerLoad
-  loader={false}
+  lazy={false}
 />
 ```
 
 #### When to use `eagerLoad`
 
-- **Tradeoff.** The component skips the per-format preload detection loop
-  that normally runs `new Image()` against AVIF, WebP, and the primary
-  format in parallel before mounting. The smart fallback chain that would
-  swap in the bundled placeholder for a single format failing is **not
-  engaged** — the browser is in charge of source negotiation.
-- **Use case.** Reach for `eagerLoad` when you want **zero skeleton
-  flash** for URLs you already know are good (CDN-served images with a
-  warm cache, hero banners above the fold, dashboards where every
-  millisecond of placeholder shimmer is visible noise). Pair it with
-  `loader={false}` for the most aggressive setup.
-- **Caveat.** If a format is unsupported by the browser, the
-  `<picture>`/`<source>` negotiation still picks the next compatible
-  format automatically — `<picture>` itself handles per-source fallback
-  at the browser level. What you lose is the **client-side smart
-  fallback chain** that detects "all my candidates failed" and renders
-  the bundled placeholder. With `eagerLoad`, the bundled placeholder
-  only kicks in when the **final** `<img>` errors (via the native
-  `onError` handler), not when an intermediate AVIF/WebP source fails
-  in a way `<picture>` could not negotiate past.
+- **For images above the fold**, such as a hero banner or a logo, where a
+  shimmer would only flash. Add `lazy={false}`, so that the browser does not
+  first check whether the image is near the viewport.
+- **Not for images further down the page.** There the skeleton shows that a
+  picture is on its way.
+- **Keep the size.** `width` and `height` (or your CSS) reserve the space with
+  and without a skeleton. Some browsers show the `alt` text in it until the
+  picture arrives.
 
 ### Custom Backend URL
 
@@ -230,12 +243,15 @@ fails, not the intermediate AVIF/WebP sources).
   src="/image.jpg"
   backendUrl="https://api.mysite.com/images"
   width={600}
+  height={400}
 />
 ```
 
 ## Helper Functions
 
-For custom implementations, you can use the exported helper functions:
+For custom implementations, you can use the exported helper functions. They work in
+the browser and on the server, in
+[React server components](#react-server-components) too.
 
 ```typescript
 import {
@@ -306,7 +322,43 @@ import Pixel from "pixel-serve-client";
 
 ## Skeleton Loader
 
-The built-in skeleton loader can be used independently:
+While it loads, the `<img>` is its own skeleton (except in `background` mode): it
+shimmers in its final box, with your `className` and `style`. The skeleton of an
+avatar is round. `loader={false}` or `eagerLoad` turns the skeleton off.
+
+**Give every image a size.** The shimmer takes its size from `width` and `height`
+or from your CSS. A side that has neither can be 0 pixels long until the image
+loads: the skeleton is invisible and the content below jumps. A fluid image keeps
+its proportions while it loads if `width` and `height` have the proportions of
+the picture and CSS does the scaling. They are also the size you request, and the
+server accepts at most 4000 for each:
+
+```tsx
+<Pixel
+  src="/uploads/photo.jpg"
+  width={1200}
+  height={800}
+  style={{ width: "100%", height: "auto" }}
+/>
+```
+
+To size the image from a class instead, add `dynamicDimension`. Without it,
+`width` and `height` are also inline styles and win over the class, even if you
+pass only one of them: the other side is then `auto`.
+
+**Your styles during loading:**
+
+- The shimmer normally replaces a background or an animation from your class
+  until the image has loaded. An inline `background`, a more specific rule or a
+  stylesheet added later wins over it and hides the shimmer.
+- The text colour is transparent until then, so that the `alt` text does not show
+  through the shimmer.
+- The corners from your class apply from the start, unless their rule sits in a
+  CSS `@layer`. Then the skeleton's own corners win until the image has loaded.
+- In `background` mode a separate skeleton element, without your `className` and
+  `style`, covers the image instead. It fills the parent, also behind your content.
+
+The same skeleton can be used on its own:
 
 ```tsx
 import { Skeleton } from "pixel-serve-client";
@@ -319,6 +371,8 @@ import { Skeleton } from "pixel-serve-client";
   className="my-skeleton"
 />;
 ```
+
+The shimmer stands still for users who prefer reduced motion (`prefers-reduced-motion: reduce`).
 
 ### Skeleton Props
 
@@ -356,7 +410,7 @@ const { buildPixelUrl, Skeleton } = require("pixel-serve-client");
 ```
 
 > **`Pixel` named export.** `Pixel` is also available as a named export
-> (`export { default as Pixel }`), in addition to the default export shown
+> (`export { Pixel }`), in addition to the default export shown
 > above — both resolve to the same component. This is purely additive for
 > CJS/tooling ergonomics (e.g. `const { Pixel } = require("pixel-serve-client")`
 > alongside other named imports like `Skeleton`); the default export is
@@ -372,17 +426,43 @@ const { buildPixelUrl, Skeleton } = require("pixel-serve-client");
 
 ## SSR Compatibility
 
-The component is SSR-safe and handles server-side rendering gracefully:
+The component renders without `window` or `document`:
 
-- Guards against `window` and `Image` access
-- Preloads images only on the client
-- Renders with initial skeleton state
+- **The image is in the server HTML**, with its sources and its size, so the
+  browser can start loading before your JavaScript runs.
+- **Nothing is lost before hydration.** An image can load or fail before React
+  attaches its handlers. The component then has the browser report the result
+  again, so the skeleton ends, the fallback works and your `onLoad` or `onError`
+  runs. A source that failed before hydration may be requested once more.
+- **The shimmer starts with hydration**, because its styles are added in the
+  browser.
+
+## React Server Components
+
+A server component, for example in the Next.js App Router, can render `<Pixel>` and
+`<Skeleton>` directly. The package marks both with `"use client"` itself, so your own
+file does not need the directive:
+
+```tsx
+// app/page.tsx
+import Pixel from "pixel-serve-client";
+
+export default function Page() {
+  return <Pixel src="/uploads/photo.jpg" alt="Photo" width={400} height={300} />;
+}
+```
+
+`buildPixelUrl`, `buildPixelSources` and `getMimeType` are not client code, so server
+components, `generateMetadata`, server actions and Next.js route handlers can call them.
+
+A server component cannot pass event handlers such as `onLoad` and `onError`. For those,
+render `<Pixel>` from a file of your own that starts with `"use client"`.
 
 ## Performance Tips
 
-1. **Set explicit dimensions**: Always provide `width` and `height` to prevent layout shift
-2. **Use `lazy` loading**: Enabled by default for better initial load
-3. **Enable modern formats**: AVIF and WebP are enabled by default for smaller file sizes
+1. **Set explicit dimensions**: Always provide `width` and `height`, or a size in CSS, to prevent layout shift and to give the skeleton its box
+2. **Keep lazy loading below the fold**: It is on by default; set `lazy={false}` only for images that are visible at once
+3. **Keep modern formats on**: AVIF and WebP are enabled by default for smaller files, and the browser requests only one format unless it fails. Firefox, as with any `<picture>`, may also request the `mimeType` format after the image has been removed or replaced
 4. **Use `direct` for external CDNs**: Skip processing for already-optimized images
 
 ## License

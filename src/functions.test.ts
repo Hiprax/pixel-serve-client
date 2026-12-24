@@ -125,6 +125,52 @@ describe("buildPixelUrl", () => {
     expect(url).toContain("src=%2Fpath+with+spaces%2Fimage.jpg");
   });
 
+  // The query is parsed, because `toContain("width=333")` would also accept
+  // `width=333.3333333333333`.
+  it.each([
+    { name: "width", given: 1000 / 3, sent: "333" },
+    { name: "width", given: 82.5, sent: "83" },
+    { name: "height", given: 1000 / 3, sent: "333" },
+    { name: "height", given: 82.5, sent: "83" },
+    { name: "quality", given: 100 / 3, sent: "33" },
+    { name: "quality", given: 82.5, sent: "83" },
+  ])(
+    "sends $name $given as $sent, since the server accepts whole numbers only",
+    ({ name, given, sent }) => {
+      const url = buildPixelUrl({ src: "/image.jpg", [name]: given });
+      expect(new URLSearchParams(url.split("?")[1]).get(name)).toBe(sent);
+    },
+  );
+
+  it.each(["width", "height", "quality"])(
+    "sends a %s of 0 instead of leaving it out",
+    (name) => {
+      const url = buildPixelUrl({ src: "/image.jpg", [name]: 0 });
+      expect(new URLSearchParams(url.split("?")[1]).get(name)).toBe("0");
+    },
+  );
+
+  // JSON data can hold null, whatever the types say. Rounded it would be 0, and
+  // the server answers that with the placeholder.
+  it.each(["width", "height", "quality"])("leaves out a %s of null", (name) => {
+    const url = buildPixelUrl({ src: "/image.jpg", [name]: null });
+    expect(new URLSearchParams(url.split("?")[1]).has(name)).toBe(false);
+  });
+
+  it("builds the URL the README documents, with whole numbers unchanged", () => {
+    const url = buildPixelUrl({
+      src: "/image.jpg",
+      width: 800,
+      height: 600,
+      format: "webp",
+      quality: 90,
+      backendUrl: "/api/v1/pixel/serve",
+    });
+    expect(url).toBe(
+      "/api/v1/pixel/serve?width=800&height=600&quality=90&format=webp&src=%2Fimage.jpg&folder=public&type=normal",
+    );
+  });
+
   it("excludes width from URL when undefined", () => {
     const url = buildPixelUrl({ src: "/image.jpg" });
     expect(url).not.toContain("width=");

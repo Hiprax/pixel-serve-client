@@ -1,13 +1,142 @@
-import { StrictMode } from "react";
-import { describe, expect, it, vi, afterEach } from "vitest";
+import {
+  createRef,
+  Fragment,
+  StrictMode,
+  useLayoutEffect,
+  type ReactElement,
+} from "react";
+import { renderToString } from "react-dom/server";
+import {
+  describe,
+  expect,
+  it,
+  vi,
+  afterEach,
+  onTestFinished,
+  type MockInstance,
+} from "vitest";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import Pixel from "./Pixel";
 import { buildPixelSources, buildPixelUrl } from "../functions";
-import { unsetImage } from "../../vitest.setup";
 import type { PixelProps } from "../types";
+import noimageJpg from "../assets/noimage.jpg";
+import noavatarPng from "../assets/noavatar.png";
 
-const waitForLoad = async (): Promise<void> =>
-  waitFor(() => expect(screen.getByRole("img")).toBeInTheDocument());
+/** The URLs of the sources, in order, and last the `src` of the <img>. */
+const offeredUrls = (): (string | null)[] => [
+  ...Array.from(document.querySelectorAll("picture source"), (source) =>
+    source.getAttribute("srcset"),
+  ),
+  screen.getByRole("img").getAttribute("src"),
+];
+
+const absolute = (url: string): string => new URL(url, document.baseURI).href;
+
+/**
+ * jsdom loads nothing, so the test names the URL the browser failed to show.
+ * The element is looked up each time: it is a new one once a single source is
+ * left.
+ */
+const reportError = (url: string): void => {
+  const img = screen.getByRole("img");
+  Object.defineProperty(img, "currentSrc", {
+    configurable: true,
+    value: absolute(url),
+  });
+  fireEvent.error(img);
+};
+
+/** Renders as a server does: without a window, a document or an Image. */
+const renderOnServer = (element: ReactElement): string => {
+  for (const name of [
+    "window",
+    "document",
+    "navigator",
+    "location",
+    "Image",
+    "HTMLImageElement",
+  ]) {
+    vi.stubGlobal(name, undefined);
+  }
+  try {
+    return renderToString(element);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+};
+
+/**
+ * Renders on the server, puts the HTML into the page and hydrates it. Fails the
+ * test when React finds a mismatch, which it reports in one of two ways.
+ * Returns the <img> of the server's HTML.
+ */
+const hydrate = (element: ReactElement): HTMLImageElement | null => {
+  const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  const container = document.createElement("div");
+  container.innerHTML = renderOnServer(element);
+  document.body.append(container);
+  onTestFinished(() => container.remove());
+  const serverImg = container.querySelector("img");
+  const onRecoverableError = vi.fn();
+  render(element, { container, hydrate: true, onRecoverableError });
+  expect(onRecoverableError.mock.calls).toEqual([]);
+  expect(consoleError.mock.calls).toEqual([]);
+  consoleError.mockRestore();
+  return serverImg;
+};
+
+/**
+ * `complete` is what the browser says about every image from now on. Returns
+ * a spy that sees each assignment to the `src` property.
+ */
+const watchSrc = ({
+  complete,
+}: {
+  complete: boolean;
+}): MockInstance<(src: string) => void> => {
+  vi.spyOn(HTMLImageElement.prototype, "complete", "get").mockReturnValue(
+    complete,
+  );
+  return vi.spyOn(HTMLImageElement.prototype, "src", "set");
+};
+
+/**
+ * Records every attribute React writes to an <img>, with the `loading` value the
+ * element had by then and whether it was inside its <picture>.
+ */
+const watchImgWrites = (): {
+  name: string;
+  value: string;
+  loading: string | null;
+  inPicture: boolean;
+}[] => {
+  const writes: ReturnType<typeof watchImgWrites> = [];
+  const setAttribute = Element.prototype.setAttribute;
+  vi.spyOn(Element.prototype, "setAttribute").mockImplementation(function (
+    this: Element,
+    name: string,
+    value: string,
+  ) {
+    if (this.tagName === "IMG") {
+      writes.push({
+        name: name.toLowerCase(),
+        value,
+        loading: this.getAttribute("loading"),
+        inPicture: this.closest("picture") !== null,
+      });
+    }
+    setAttribute.call(this, name, value);
+  });
+  return writes;
+};
+
+const photo = { src: "/photo.jpg", width: 300, height: 200 };
+const [avif, webp, jpeg] = buildPixelSources(photo).map(({ src }) => src);
+
+const reactModes = [
+  { mode: "without StrictMode", Mode: Fragment },
+  { mode: "in StrictMode", Mode: StrictMode },
+];
 
 describe("Pixel component", () => {
   it("renders picture sources and hides skeleton after load", async () => {
@@ -21,32 +150,25 @@ describe("Pixel component", () => {
       />,
     );
 
-    expect(
-      screen.getByRole("presentation", { hidden: true }),
-    ).toBeInTheDocument();
-
-    await waitForLoad();
-  });
-
-  it("falls back immediately when Image is undefined (SSR-safe)", async () => {
-    unsetImage();
-    render(
-      <Pixel
-        src="/noimg.jpg"
-        loader={false}
-        avif={false}
-        webp={false}
-        mimeType="jpeg"
-      />,
-    );
     const img = await screen.findByRole("img");
-    expect(img.getAttribute("src")).toContain("src=%2Fnoimg.jpg");
+    expect(offeredUrls()).toEqual(
+      ["avif", "webp", "jpeg", "jpeg"].map((format) =>
+        expect.stringContaining(`format=${format}`),
+      ),
+    );
+    expect(img).toHaveClass("pixel-serve-skeleton");
+
+    fireEvent.load(img);
+
+    expect(document.querySelector(".pixel-serve-skeleton")).toBeNull();
+    expect(screen.getByRole("img")).toBe(img);
+    expect(document.querySelectorAll("picture source")).toHaveLength(3);
   });
 
   it("falls back when image fails to load", async () => {
     render(
       <Pixel
-        src="fail-image.jpg"
+        src="photo.jpg"
         width={120}
         height={120}
         backendUrl="/api/v1/pixel/serve"
@@ -54,7 +176,11 @@ describe("Pixel component", () => {
     );
 
     const img = await screen.findByRole("img");
-    expect(img.getAttribute("src")).not.toContain("fail-image.jpg");
+    // An error without a `currentSrc`: the browser could use no source at all.
+    fireEvent.error(img);
+
+    expect(offeredUrls()).toEqual([noimageJpg]);
+    expect(document.querySelector(".pixel-serve-skeleton")).toBeNull();
   });
 
   it("supports direct mode with raw src", async () => {
@@ -63,7 +189,7 @@ describe("Pixel component", () => {
     expect(img.getAttribute("src")).toBe("/raw.jpg");
   });
 
-  it("renders background mode without loader", async () => {
+  it("renders background mode without loader", () => {
     render(
       <Pixel
         src="/bg.jpg"
@@ -74,7 +200,6 @@ describe("Pixel component", () => {
         dynamicDimension
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("src")).toContain("src=%2Fbg.jpg");
     // Background-fit absolute positioning must land on the <img> — the sole
@@ -106,7 +231,7 @@ describe("Pixel component", () => {
   it("falls back to avatar placeholder when load fails and formats off", async () => {
     render(
       <Pixel
-        src="fail-avatar.jpg"
+        src="avatar.jpg"
         type="avatar"
         avif={false}
         webp={false}
@@ -115,13 +240,13 @@ describe("Pixel component", () => {
       />,
     );
     const img = await screen.findByRole("img");
-    expect(img.getAttribute("src")).toContain("noavatar");
-    expect(img.getAttribute("src")).toContain("png");
+    reportError(img.getAttribute("src") ?? "");
+
+    expect(offeredUrls()).toEqual([noavatarPng]);
   });
 
-  it("renders with custom className", async () => {
+  it("renders with custom className", () => {
     render(<Pixel src="/image.jpg" className="custom-class" loader={false} />);
-    await waitForLoad();
     // The className lands on the <img> (the sole styled element in the
     // multi-source branch); the <picture> wrapper never receives it.
     const styledEl = document.querySelector(".custom-class");
@@ -129,7 +254,7 @@ describe("Pixel component", () => {
     expect(styledEl?.tagName).toBe("IMG");
   });
 
-  it("applies className/style to exactly one element in the multi-source branch (the <img>, not <picture>)", async () => {
+  it("applies className/style to exactly one element in the multi-source branch (the <img>, not <picture>)", () => {
     render(
       <Pixel
         src="/styled-multi.jpg"
@@ -141,7 +266,6 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     const picture = document.querySelector("picture");
     expect(picture).toBeInTheDocument();
@@ -167,21 +291,19 @@ describe("Pixel component", () => {
     expect(img).toBeInTheDocument();
   });
 
-  it("renders with eager loading when lazy is false", async () => {
+  it("renders with eager loading when lazy is false", () => {
     render(<Pixel src="/image.jpg" lazy={false} loader={false} />);
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("loading")).toBe("eager");
   });
 
-  it("renders with lazy loading by default", async () => {
+  it("renders with lazy loading by default", () => {
     render(<Pixel src="/image.jpg" loader={false} />);
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("loading")).toBe("lazy");
   });
 
-  it("applies custom style to image", async () => {
+  it("applies custom style to image", () => {
     render(
       <Pixel
         src="/image.jpg"
@@ -189,12 +311,11 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.style.borderRadius).toBe("10px");
   });
 
-  it("renders with private folder setting", async () => {
+  it("renders with private folder setting", () => {
     render(
       <Pixel
         src="/image.jpg"
@@ -203,7 +324,6 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("src")).toContain("folder=private");
     expect(img.getAttribute("src")).toContain("userId=user123");
@@ -212,7 +332,7 @@ describe("Pixel component", () => {
   it("uses fallbackSrc when provided", async () => {
     render(
       <Pixel
-        src="fail-image.jpg"
+        src="photo.jpg"
         fallbackSrc="/fallback.jpg"
         loader={false}
         avif={false}
@@ -224,14 +344,13 @@ describe("Pixel component", () => {
     expect(img.getAttribute("src")).toContain("src=%2Ffallback.jpg");
   });
 
-  it("renders avatar type correctly", async () => {
+  it("renders avatar type correctly", () => {
     render(<Pixel src="/avatar.jpg" type="avatar" loader={false} />);
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("src")).toContain("type=avatar");
   });
 
-  it("passes additional props to img element", async () => {
+  it("passes additional props to img element", () => {
     render(
       <Pixel
         src="/image.jpg"
@@ -240,7 +359,6 @@ describe("Pixel component", () => {
         title="Image title"
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("data-testid")).toBe("custom-id");
     expect(img.getAttribute("title")).toBe("Image title");
@@ -250,7 +368,8 @@ describe("Pixel component", () => {
     render(
       <Pixel src="/loading-image.jpg" width={300} height={200} loader={true} />,
     );
-    const skeleton = screen.getByRole("presentation", { hidden: true });
+    const skeleton = screen.getByRole("img");
+    expect(skeleton).toHaveClass("pixel-serve-skeleton");
     expect(skeleton.style.width).toBe("300px");
     expect(skeleton.style.height).toBe("200px");
   });
@@ -265,8 +384,9 @@ describe("Pixel component", () => {
         loader={true}
       />,
     );
-    const skeleton = screen.getByRole("presentation", { hidden: true });
-    expect(skeleton.style.borderRadius).toBe("50%");
+    const skeleton = screen.getByRole("img");
+    expect(skeleton).toHaveClass("pixel-serve-skeleton");
+    expect(getComputedStyle(skeleton).borderRadius).toBe("50%");
   });
 
   it("renders background skeleton positioning", () => {
@@ -275,88 +395,37 @@ describe("Pixel component", () => {
     expect(skeleton.style.position).toBe("absolute");
   });
 
-  it("renders with custom quality", async () => {
+  it("renders with custom quality", () => {
     render(<Pixel src="/image.jpg" quality={90} loader={false} />);
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("src")).toContain("quality=90");
   });
 
-  it("renders with custom backendUrl", async () => {
+  it("renders with custom backendUrl", () => {
     render(<Pixel src="/image.jpg" backendUrl="/custom/api" loader={false} />);
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("src")).toContain("/custom/api");
   });
 
-  it("cancels in-flight preload after unmount so no state update is attempted", async () => {
-    // React 18+ removed the "state-update-after-unmount" warning, so the old
-    // console.error spy was a no-op. This test verifies the actual cancel
-    // semantics: drive a deferred Image mock whose onload only fires AFTER
-    // unmount, then assert that no setState was attempted post-unmount.
-    type DeferredImage = {
-      complete: false;
-      naturalWidth: 0;
-      onload: (() => void) | null;
-      onerror: (() => void) | null;
-      crossOrigin: string | null;
-      referrerPolicy: string;
-      src: string;
-      _fire: () => void;
-    };
-    const pending: DeferredImage[] = [];
-    class ManualImage {
-      public complete = false as const;
-      public naturalWidth = 0 as const;
-      public onload: (() => void) | null = null;
-      public onerror: (() => void) | null = null;
-      public crossOrigin: string | null = null;
-      public referrerPolicy = "";
-      private _src = "";
-      set src(value: string) {
-        this._src = value;
-      }
-      get src(): string {
-        return this._src;
-      }
-      _fire(): void {
-        this.onload?.();
-      }
-    }
-    const originalImage = (globalThis as unknown as { Image: typeof Image })
-      .Image;
-    (globalThis as unknown as { Image: unknown }).Image = function (): unknown {
-      const inst = new ManualImage();
-      pending.push(inst as unknown as DeferredImage);
-      return inst;
-    };
+  it("tells the caller nothing about a result that arrives after unmount", () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    const onLoad = vi.fn();
+    const onError = vi.fn();
+    const { unmount } = render(
+      <Pixel {...photo} onLoad={onLoad} onError={onError} />,
+    );
+    const img = screen.getByRole("img");
+    unmount();
 
-    // Spy on console.error to catch any React warnings or thrown errors that
-    // would escape into the test harness if the cancel guard regresses.
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    // The browser may still finish or drop a download that was under way.
+    fireEvent.load(img);
+    fireEvent.error(img);
 
-    try {
-      const { unmount } = render(<Pixel src="/image.jpg" loader={false} />);
-      // Unmount BEFORE any preload Image fires its onload callback.
-      unmount();
-
-      // Now fire the pending onloads. With the cancel flag working, the
-      // post-await `if (cancelled) return;` short-circuits and never reaches
-      // setDisplayedSrcSet / setImageLoaded.
-      for (const img of pending) img._fire();
-
-      // Let the microtask queue drain so any racing setState would run.
-      await Promise.resolve();
-      await Promise.resolve();
-
-      // No throws and no console.error noise (the only thing a regression
-      // could surface in React 18+; the legacy warning is gone but a stray
-      // setState on an unmounted tree still logs in dev under certain paths).
-      expect(consoleSpy).not.toHaveBeenCalled();
-    } finally {
-      consoleSpy.mockRestore();
-      (globalThis as unknown as { Image: typeof Image }).Image = originalImage;
-    }
+    expect(onLoad).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
   });
 
   it("re-renders with new sources when src prop changes", async () => {
@@ -381,18 +450,13 @@ describe("Pixel component", () => {
         mimeType="jpeg"
       />,
     );
-    // `findByRole` alone would race here: the stale image1 `<img>` still
-    // satisfies the role query the instant after `rerender`, before the
-    // preload effect swaps in image2. Assert inside `waitFor` so it retries
-    // until the src itself reflects the new image (same pattern used by the
-    // StrictMode/rapid-src-change tests below).
     await waitFor(() => {
       const img2 = screen.getByRole("img");
       expect(img2.getAttribute("src")).toContain("src=%2Fimage2.jpg");
     });
   });
 
-  it("applies fixed dimensions when dynamicDimension is false", async () => {
+  it("applies fixed dimensions when dynamicDimension is false", () => {
     render(
       <Pixel
         src="/image.jpg"
@@ -402,13 +466,25 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.style.width).toBe("300px");
     expect(img.style.height).toBe("200px");
   });
 
-  it("does not apply fixed dimensions when dynamicDimension is true", async () => {
+  it.each([
+    { given: { width: 300 }, width: "300px", height: "auto" },
+    { given: { height: 200 }, width: "auto", height: "200px" },
+  ])(
+    "sets the other side to auto when only one is given: $given",
+    ({ given, width, height }) => {
+      render(<Pixel src="/image.jpg" {...given} />);
+      const img = screen.getByRole("img");
+      expect(img.style.width).toBe(width);
+      expect(img.style.height).toBe(height);
+    },
+  );
+
+  it("does not apply fixed dimensions when dynamicDimension is true", () => {
     render(
       <Pixel
         src="/image.jpg"
@@ -418,7 +494,6 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.style.width).not.toBe("300px");
     expect(img.style.height).not.toBe("200px");
@@ -435,7 +510,7 @@ describe("Pixel component", () => {
   it("falls back to normal placeholder when all sources fail and type is normal", async () => {
     render(
       <Pixel
-        src="fail-all.jpg"
+        src="photo.jpg"
         type="normal"
         avif={false}
         webp={false}
@@ -444,10 +519,12 @@ describe("Pixel component", () => {
       />,
     );
     const img = await screen.findByRole("img");
-    expect(img.getAttribute("src")).toContain("noimage");
+    reportError(img.getAttribute("src") ?? "");
+
+    expect(offeredUrls()).toEqual([noimageJpg]);
   });
 
-  it("renders picture element with multiple sources when formats enabled", async () => {
+  it("renders picture element with multiple sources when formats enabled", () => {
     render(
       <Pixel
         src="/image.jpg"
@@ -457,14 +534,13 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const picture = document.querySelector("picture");
     expect(picture).toBeInTheDocument();
     const sources = picture?.querySelectorAll("source");
     expect(sources?.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("renders exactly one image/webp source with no duplicate-key warning when mimeType is webp", async () => {
+  it("renders exactly one image/webp source with no duplicate-key warning when mimeType is webp", () => {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       render(
@@ -476,7 +552,6 @@ describe("Pixel component", () => {
           loader={false}
         />,
       );
-      await waitForLoad();
       const picture = document.querySelector("picture");
       expect(picture).toBeInTheDocument();
       const sources = picture?.querySelectorAll("source");
@@ -491,10 +566,9 @@ describe("Pixel component", () => {
     }
   });
 
-  it("passes onClick handler to img element", async () => {
+  it("passes onClick handler to img element", () => {
     const handleClick = vi.fn();
     render(<Pixel src="/image.jpg" onClick={handleClick} loader={false} />);
-    await waitForLoad();
     const img = screen.getByRole("img");
     img.click();
     expect(handleClick).toHaveBeenCalledTimes(1);
@@ -517,14 +591,20 @@ describe("Pixel component", () => {
     expect(img.getAttribute("src")).not.toContain("src=%2Foriginal.jpg");
   });
 
-  it("hides image with 1px dimensions while loading", () => {
+  it("hides the alt text and keeps the real box while loading", () => {
     render(
       <Pixel src="/loading-image.jpg" width={300} height={200} loader={true} />,
     );
-    // While loading, image should not be visible (no img role yet or hidden)
-    const imgs = screen.queryAllByRole("img");
-    // No img should be rendered yet since displayedSrcSet is empty
-    expect(imgs.length).toBe(0);
+    const img = screen.getByRole("img");
+    // Some browsers paint the alt text while loading; it would cover the
+    // shimmer. The box is the real one, for the layout and for lazy loading.
+    expect(img).toHaveClass("pixel-serve-skeleton");
+    expect(img.style.color).toBe("transparent");
+    expect(img.style.width).toBe("300px");
+    expect(img.style.height).toBe("200px");
+
+    fireEvent.load(img);
+    expect(img.style.color).toBe("");
   });
 
   it("onError handler triggers fallback for normal type", async () => {
@@ -634,9 +714,7 @@ describe("Pixel component", () => {
 
     fireEvent.error(img);
 
-    // handleImgError collapses displayedSrcSet down to a single fallback
-    // source, so renderImage now takes the standalone-<img> branch instead
-    // of re-rendering a multi-source <picture> wrapper.
+    // Only the placeholder is left, and a single source needs no <picture>.
     await waitFor(() => {
       const updatedImg = screen.getByRole("img");
       expect(updatedImg.getAttribute("src")).toContain("noimage");
@@ -645,56 +723,29 @@ describe("Pixel component", () => {
     expect(screen.getAllByRole("img")).toHaveLength(1);
   });
 
-  it("keeps webp and jpeg but drops avif when only the avif preload fails", async () => {
-    class PartialFailImage {
-      public onload: (() => void) | null = null;
-      public onerror: (() => void) | null = null;
-      public complete = false;
-      public naturalWidth = 0;
-      set src(value: string) {
-        if (value.includes("format=avif")) {
-          setTimeout(() => this.onerror?.(), 0);
-        } else {
-          setTimeout(() => this.onload?.(), 0);
-        }
-      }
-    }
-    const originalImage = (globalThis as unknown as { Image: typeof Image })
-      .Image;
-    (globalThis as unknown as { Image: unknown }).Image = PartialFailImage;
+  it("keeps webp and jpeg but drops avif when only the avif source fails", () => {
+    render(
+      <Pixel
+        src="/partial-fail.jpg"
+        avif={true}
+        webp={true}
+        mimeType="jpeg"
+        loader={false}
+      />,
+    );
+    reportError(offeredUrls()[0] ?? "");
 
-    try {
-      render(
-        <Pixel
-          src="/partial-fail.jpg"
-          avif={true}
-          webp={true}
-          mimeType="jpeg"
-          loader={false}
-        />,
-      );
-      await waitForLoad();
-      const picture = document.querySelector("picture");
-      expect(picture).toBeInTheDocument();
-      const sources = picture?.querySelectorAll("source");
-      // Only avif was rejected: successfulSources preserves original order,
-      // filtering avif out while keeping webp and the primary jpeg.
-      expect(sources?.length).toBe(2);
-      expect(
-        picture?.querySelector('source[type="image/webp"]'),
-      ).toBeInTheDocument();
-      expect(
-        picture?.querySelector('source[type="image/jpeg"]'),
-      ).toBeInTheDocument();
-      expect(
-        picture?.querySelector('source[type="image/avif"]'),
-      ).not.toBeInTheDocument();
-    } finally {
-      (globalThis as unknown as { Image: typeof Image }).Image = originalImage;
-    }
+    const picture = document.querySelector("picture");
+    expect(picture).toBeInTheDocument();
+    const sources = picture?.querySelectorAll("source");
+    // Only avif failed: the others stay, in their original order.
+    expect(Array.from(sources ?? [], (source) => source.type)).toEqual([
+      "image/webp",
+      "image/jpeg",
+    ]);
   });
 
-  it("honors an explicit loading override on the picture inner img", async () => {
+  it("honors an explicit loading override on the picture inner img", () => {
     render(
       <Pixel
         src="/loading-override.jpg"
@@ -703,7 +754,6 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.getAttribute("loading")).toBe("eager");
   });
@@ -735,77 +785,42 @@ describe("Pixel component", () => {
     expect(img.getAttribute("loading")).toBe("eager");
   });
 
-  it("StrictMode rapid src change shows only the final src without flicker", async () => {
-    const { rerender } = render(
-      <StrictMode>
-        <Pixel
-          src="/strict1.jpg"
-          loader={false}
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-        />
-      </StrictMode>,
-    );
-    rerender(
-      <StrictMode>
-        <Pixel
-          src="/strict2.jpg"
-          loader={false}
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-        />
-      </StrictMode>,
-    );
-
-    await waitFor(() => {
-      const img = screen.getByRole("img");
-      expect(img.getAttribute("src")).toContain("src=%2Fstrict2.jpg");
-    });
-    // Verify the stale first-src never wins the race
-    const finalImg = screen.getByRole("img");
-    expect(finalImg.getAttribute("src")).not.toContain("src=%2Fstrict1.jpg");
-  });
-
-  it("resolves preload immediately for cached images (img.complete=true)", async () => {
-    // Replace the default mock with one whose `complete` flips to true
-    // synchronously after the consumer assigns `src`.
-    class CachedImage {
-      public complete = false;
-      public naturalWidth = 0;
-      public onload: (() => void) | null = null;
-      public onerror: (() => void) | null = null;
-      set src(_value: string) {
-        this.complete = true;
-        this.naturalWidth = 100;
-      }
-    }
-    const originalImage = (globalThis as unknown as { Image: typeof Image })
-      .Image;
-    (globalThis as unknown as { Image: unknown }).Image = CachedImage;
-
-    try {
-      render(
-        <Pixel
-          src="/cached.jpg"
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-          loader={true}
-          width={50}
-          height={50}
-        />,
+  it.each(reactModes)(
+    "shows only the last of several quick src changes, whatever the earlier images report, $mode",
+    ({ Mode }) => {
+      const onLoad = vi.fn();
+      const onError = vi.fn();
+      const view = (src: string): ReactElement => (
+        <Mode>
+          <Pixel {...photo} src={src} onLoad={onLoad} onError={onError} />
+        </Mode>
       );
-      // Image should appear without ever needing the async preload tick.
-      const img = await screen.findByRole("img");
-      expect(img.getAttribute("src")).toContain("src=%2Fcached.jpg");
-    } finally {
-      (globalThis as unknown as { Image: typeof Image }).Image = originalImage;
-    }
-  });
+      const { rerender } = render(view("/first.jpg"));
+      const first = screen.getByRole("img");
+      rerender(view("/second.jpg"));
+      const second = screen.getByRole("img");
+      rerender(view("/third.jpg"));
 
-  it("caller-supplied style.width overrides prop width", async () => {
+      fireEvent.load(first);
+      fireEvent.error(second);
+
+      const urls = buildPixelSources({ ...photo, src: "/third.jpg" }).map(
+        ({ src }) => src,
+      );
+      expect(offeredUrls()).toEqual([...urls, urls[2]]);
+      const third = screen.getByRole("img");
+      expect(third).toHaveClass("pixel-serve-skeleton");
+      expect(onLoad).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+
+      fireEvent.load(third);
+
+      expect(third).not.toHaveClass("pixel-serve-skeleton");
+      expect(onLoad).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("caller-supplied style.width overrides prop width", () => {
     render(
       <Pixel
         src="/style-prio.jpg"
@@ -815,13 +830,12 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.style.width).toBe("50%");
     expect(img.style.height).toBe("75%");
   });
 
-  it("renders style props verbatim when width and height are not provided", async () => {
+  it("renders style props verbatim when width and height are not provided", () => {
     render(
       <Pixel
         src="/no-dims.jpg"
@@ -829,7 +843,6 @@ describe("Pixel component", () => {
         loader={false}
       />,
     );
-    await waitForLoad();
     const img = screen.getByRole("img");
     expect(img.style.width).toBe("75%");
     expect(img.style.margin).toBe("10px");
@@ -851,6 +864,42 @@ describe("Pixel component", () => {
     expect(img.getAttribute("height")).toBe("240");
   });
 
+  it("requests whole pixels but keeps the caller's fractional size on the img", async () => {
+    const { container } = render(
+      <Pixel
+        src="/computed-size.jpg"
+        width={1000 / 3}
+        height={62.5}
+        quality={82.5}
+      />,
+    );
+    const img = await screen.findByRole("img");
+
+    const requested = [
+      ...Array.from(container.querySelectorAll("source"), (source) =>
+        source.getAttribute("srcset"),
+      ),
+      img.getAttribute("src"),
+    ].map((url) => {
+      const query = new URLSearchParams(url?.split("?")[1]);
+      return ["format", "width", "height", "quality"].map((name) =>
+        query.get(name),
+      );
+    });
+    expect(requested).toEqual([
+      ["avif", "333", "63", "83"],
+      ["webp", "333", "63", "83"],
+      ["jpeg", "333", "63", "83"],
+      ["jpeg", "333", "63", "83"],
+    ]);
+
+    // Rounding here too would shift the layout the caller computed.
+    expect(img.style.width).toBe("333.3333333333333px");
+    expect(img.style.height).toBe("62.5px");
+    expect(img.getAttribute("width")).toBe("333.3333333333333");
+    expect(img.getAttribute("height")).toBe("62.5");
+  });
+
   it("omits width/height HTML attributes when props are undefined", async () => {
     render(
       <Pixel src="/no-attrs.jpg" loader={false} avif={false} webp={false} />,
@@ -860,222 +909,116 @@ describe("Pixel component", () => {
     expect(img.hasAttribute("height")).toBe(false);
   });
 
-  it("forwards crossOrigin and referrerPolicy to the preload Image instance", async () => {
+  // An empty value is valid HTML and means "anonymous". Without the attribute the
+  // image loads without CORS, and a canvas that draws it cannot be read.
+  it.each(["", "anonymous", "use-credentials"] as const)(
+    "forwards crossOrigin=%o as it is",
+    (crossOrigin) => {
+      render(<Pixel src="/image.jpg" crossOrigin={crossOrigin} />);
+      expect(screen.getByRole("img")).toHaveAttribute(
+        "crossorigin",
+        crossOrigin,
+      );
+    },
+  );
+
+  // React 18 writes attributes in the order of the props, and in WebKit a
+  // `srcSet` starts a request at once: without CORS and with a referrer, if the
+  // other two are not there yet. The server output shows that order.
+  it("puts crossOrigin and referrerPolicy before a srcSet that the caller wrote first", () => {
+    const html = renderToString(
+      <Pixel
+        direct
+        src="/image.jpg"
+        srcSet="/image-2x.jpg 2x"
+        crossOrigin="anonymous"
+        referrerPolicy="no-referrer"
+      />,
+    );
+    const names = [...html.matchAll(/ ([\w-]+)="/g)].map(([, name]) =>
+      name.toLowerCase(),
+    );
+    const srcSet = names.indexOf("srcset");
+    expect(srcSet).toBeGreaterThan(-1);
+    expect(names.slice(0, srcSet)).toEqual(
+      expect.arrayContaining(["crossorigin", "referrerpolicy"]),
+    );
+  });
+
+  it("sends no crossorigin or referrerpolicy attribute of its own", () => {
+    render(<Pixel src="/image.jpg" />);
+    const img = screen.getByRole("img");
+    expect(img).not.toHaveAttribute("crossorigin");
+    expect(img).not.toHaveAttribute("referrerpolicy");
+  });
+
+  it("forwards crossOrigin and referrerPolicy to the <img> before its src", async () => {
+    // Records what the <img> already carries at each assignment of `src`: an
+    // attribute that arrives later would not apply to the first request.
     const assignments: Array<{
       crossOrigin: string | null;
-      referrerPolicy: string;
+      referrerPolicy: string | null;
     }> = [];
-
-    class TrackingImage {
-      private _crossOrigin: string | null = null;
-      private _referrerPolicy = "";
-      public onload: (() => void) | null = null;
-      public onerror: (() => void) | null = null;
-      public complete = false;
-      public naturalWidth = 0;
-      set crossOrigin(value: string | null) {
-        this._crossOrigin = value;
-      }
-      get crossOrigin(): string | null {
-        return this._crossOrigin;
-      }
-      set referrerPolicy(value: string) {
-        this._referrerPolicy = value;
-      }
-      get referrerPolicy(): string {
-        return this._referrerPolicy;
-      }
-      set src(_value: string) {
-        assignments.push({
-          crossOrigin: this._crossOrigin,
-          referrerPolicy: this._referrerPolicy,
-        });
-        setTimeout(() => this.onload?.(), 0);
-      }
-    }
-
-    const originalImage = (globalThis as unknown as { Image: typeof Image })
-      .Image;
-    (globalThis as unknown as { Image: unknown }).Image = TrackingImage;
-
-    try {
-      render(
-        <Pixel
-          src="/cors.jpg"
-          crossOrigin="anonymous"
-          referrerPolicy="no-referrer"
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-          loader={false}
-        />,
-      );
-      await screen.findByRole("img");
-      // Every preload instance must have received the explicit attributes
-      // BEFORE the src assignment (so the browser uses them on the fetch).
-      expect(assignments.length).toBeGreaterThan(0);
-      for (const a of assignments) {
-        expect(a.crossOrigin).toBe("anonymous");
-        expect(a.referrerPolicy).toBe("no-referrer");
-      }
-    } finally {
-      (globalThis as unknown as { Image: typeof Image }).Image = originalImage;
-    }
-  });
-
-  describe("Pixel resilience (Task 14)", () => {
-    it("survives rapid src changes and renders the final src", async () => {
-      // Multiple rerenders in quick succession previously could let an
-      // earlier preload "win" via the mounted ref. With cancellation scoped
-      // per effect run, only the last src must end up in the DOM.
-      const { rerender } = render(
-        <Pixel
-          src="/rapid1.jpg"
-          loader={false}
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-        />,
-      );
-      rerender(
-        <Pixel
-          src="/rapid2.jpg"
-          loader={false}
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-        />,
-      );
-      rerender(
-        <Pixel
-          src="/rapid3.jpg"
-          loader={false}
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-        />,
-      );
-      rerender(
-        <Pixel
-          src="/rapid4.jpg"
-          loader={false}
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-        />,
-      );
-
-      await waitFor(() => {
-        const img = screen.getByRole("img");
-        expect(img.getAttribute("src")).toContain("src=%2Frapid4.jpg");
+    const record = (img: Element): void => {
+      assignments.push({
+        crossOrigin: img.getAttribute("crossorigin"),
+        referrerPolicy: img.getAttribute("referrerpolicy"),
       });
-      const finalImg = screen.getByRole("img");
-      // No stale src must win the race even with four back-to-back rerenders.
-      expect(finalImg.getAttribute("src")).not.toContain("src=%2Frapid1.jpg");
-      expect(finalImg.getAttribute("src")).not.toContain("src=%2Frapid2.jpg");
-      expect(finalImg.getAttribute("src")).not.toContain("src=%2Frapid3.jpg");
+    };
+    const setAttribute = Element.prototype.setAttribute;
+    vi.spyOn(Element.prototype, "setAttribute").mockImplementation(function (
+      this: Element,
+      name: string,
+      value: string,
+    ) {
+      if (this.tagName === "IMG" && name === "src") record(this);
+      setAttribute.call(this, name, value);
     });
 
-    it("falls back gracefully when the Image constructor throws (SSR-like)", async () => {
-      const originalImage = (globalThis as unknown as { Image: typeof Image })
-        .Image;
-      // Simulate an environment where calling `new Image()` raises (e.g. a
-      // misbehaving SSR polyfill). The preload helper must catch the throw
-      // so the component still renders without crashing the test harness.
-      (globalThis as unknown as { Image: unknown }).Image = function (): never {
-        throw new Error("Image constructor unavailable");
-      };
-      const consoleSpy = vi
-        .spyOn(console, "error")
-        .mockImplementation(() => {});
-      try {
-        render(
-          <Pixel
-            src="/throws.jpg"
-            avif={false}
-            webp={false}
-            mimeType="jpeg"
-            loader={false}
-          />,
-        );
-        // The component should still surface an <img> via the fallback path
-        // (the all-sources-failed branch renders the bundled placeholder).
-        const img = await screen.findByRole("img");
-        // Either fallback noimage asset is acceptable here — the assertion is
-        // that the component recovered to a real <img> tag without throwing.
-        expect(img.getAttribute("src")).toBeTruthy();
-      } finally {
-        consoleSpy.mockRestore();
-        (globalThis as unknown as { Image: typeof Image }).Image =
-          originalImage;
-      }
-    });
+    render(
+      <Pixel
+        src="/cors.jpg"
+        crossOrigin="anonymous"
+        referrerPolicy="no-referrer"
+        avif={false}
+        webp={false}
+        mimeType="jpeg"
+        loader={false}
+      />,
+    );
 
-    it('treats width=0 / height=0 as explicit dimensions (renders 0px and width="0" attribute)', async () => {
-      // Documented behavior: width=0 and height=0 are *valid* numbers, not
-      // sentinel falsy values. The dimensions branch (`width !== undefined`)
-      // fires, the inline style emits "0px", and the HTML attribute is "0".
-      // The schema server-side would reject these at the bounds check, but
-      // the client component is permissive and forwards them verbatim.
-      render(
-        <Pixel
-          src="/zero.jpg"
-          width={0}
-          height={0}
-          loader={false}
-          avif={false}
-          webp={false}
-          mimeType="jpeg"
-        />,
-      );
-      const img = await screen.findByRole("img");
-      expect(img.getAttribute("width")).toBe("0");
-      expect(img.getAttribute("height")).toBe("0");
-      expect(img.style.width).toBe("0px");
-      expect(img.style.height).toBe("0px");
-    });
+    const img = await screen.findByRole("img");
+    expect(img).toHaveAttribute("crossorigin", "anonymous");
+    expect(img).toHaveAttribute("referrerpolicy", "no-referrer");
+    expect(assignments.length).toBeGreaterThan(0);
+    for (const a of assignments) {
+      expect(a.crossOrigin).toBe("anonymous");
+      expect(a.referrerPolicy).toBe("no-referrer");
+    }
   });
 
-  it("eagerLoad renders picture immediately without preload chain", async () => {
-    // Force any accidental preload to fail — the eager path must not run it.
-    class HostileImage {
-      public onload: (() => void) | null = null;
-      public onerror: (() => void) | null = null;
-      public complete = false;
-      public naturalWidth = 0;
-      set src(_value: string) {
-        setTimeout(() => this.onerror?.(), 0);
-      }
-    }
-    const originalImage = (globalThis as unknown as { Image: typeof Image })
-      .Image;
-    (globalThis as unknown as { Image: unknown }).Image = HostileImage;
-
-    try {
-      render(
-        <Pixel
-          src="/eager.jpg"
-          eagerLoad
-          loader
-          width={100}
-          height={100}
-          avif={true}
-          webp={true}
-          mimeType="jpeg"
-        />,
-      );
-      // Skeleton must NOT appear because imageLoaded starts true in eagerLoad.
-      expect(
-        screen.queryByRole("presentation", { hidden: true }),
-      ).not.toBeInTheDocument();
-      // Picture + <source> elements must be in the DOM straight away.
-      const picture = document.querySelector("picture");
-      expect(picture).toBeInTheDocument();
-      const img = screen.getByRole("img");
-      expect(img.getAttribute("src")).toContain("src=%2Feager.jpg");
-    } finally {
-      (globalThis as unknown as { Image: typeof Image }).Image = originalImage;
-    }
+  it('treats width=0 / height=0 as explicit dimensions (renders 0px and width="0" attribute)', async () => {
+    // Documented behavior: width=0 and height=0 are *valid* numbers, not
+    // sentinel falsy values. The dimensions branch (`width !== undefined`)
+    // fires, the inline style emits "0px", and the HTML attribute is "0".
+    // The schema server-side would reject these at the bounds check, but
+    // the client component is permissive and forwards them verbatim.
+    render(
+      <Pixel
+        src="/zero.jpg"
+        width={0}
+        height={0}
+        loader={false}
+        avif={false}
+        webp={false}
+        mimeType="jpeg"
+      />,
+    );
+    const img = await screen.findByRole("img");
+    expect(img.getAttribute("width")).toBe("0");
+    expect(img.getAttribute("height")).toBe("0");
+    expect(img.style.width).toBe("0px");
+    expect(img.style.height).toBe("0px");
   });
 
   it("composes a caller-supplied onError with the internal fallback in eagerLoad mode", async () => {
@@ -1093,7 +1036,6 @@ describe("Pixel component", () => {
         onError={callerOnError}
       />,
     );
-    // eagerLoad renders <picture> synchronously — no preload chain to await.
     const picture = document.querySelector("picture");
     expect(picture).toBeInTheDocument();
     const img = screen.getByRole("img");
@@ -1101,9 +1043,6 @@ describe("Pixel component", () => {
       "src=%2Feager-error-composed.jpg",
     );
 
-    // eagerLoad relies entirely on the native onError handler for fallback
-    // (there is no preload-based success/fail detection in this mode), so
-    // this exercises a distinct runtime path to the same composed handler.
     fireEvent.error(img);
 
     await waitFor(() => {
@@ -1113,7 +1052,7 @@ describe("Pixel component", () => {
     expect(callerOnError).toHaveBeenCalledTimes(1);
   });
 
-  it("eagerLoad honors fallbackSrc immediately without the preload chain", () => {
+  it("eagerLoad uses fallbackSrc instead of src for every source", () => {
     render(
       <Pixel
         src="/eager-original.jpg"
@@ -1127,9 +1066,6 @@ describe("Pixel component", () => {
         mimeType="jpeg"
       />,
     );
-    // eagerLoad's initial useState lazy-initializer builds sources from
-    // `fallbackSrc ?? src` on the very first render, so this must hold true
-    // synchronously with no preload/await involved.
     const picture = document.querySelector("picture");
     expect(picture).toBeInTheDocument();
     const img = screen.getByRole("img");
@@ -1208,6 +1144,792 @@ describe("Pixel component", () => {
     expect(img).toBeInTheDocument();
     expect(img.getAttribute("width")).toBe("64");
     expect(img.getAttribute("height")).toBe("64");
+  });
+
+  describe("native loading", () => {
+    it("leaves every download to the <img>: no Image object is ever created", () => {
+      const ImageSpy = vi.fn();
+      vi.stubGlobal("Image", ImageSpy);
+      try {
+        const { rerender, unmount } = render(<Pixel {...photo} />);
+        rerender(<Pixel {...photo} src="/next.jpg" />);
+        rerender(<Pixel {...photo} src="/eager.jpg" eagerLoad />);
+        expect(screen.getByRole("img")).toHaveAttribute(
+          "src",
+          buildPixelUrl({ ...photo, src: "/eager.jpg", format: "jpeg" }),
+        );
+        unmount();
+        expect(ImageSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("offers every format and shimmers in the final box from the first render, then shows the loaded image", () => {
+      const onLoad = vi.fn();
+      const { container } = render(
+        <Pixel {...photo} className="card" onLoad={onLoad} />,
+      );
+
+      expect(offeredUrls()).toEqual([avif, webp, jpeg, jpeg]);
+      const img = screen.getByRole("img");
+      expect(img).toHaveClass("pixel-serve-skeleton", "card");
+      expect(img).toHaveAttribute("loading", "lazy");
+      expect(img).toHaveStyle({ width: "300px", height: "200px" });
+      // The image is its own skeleton: nothing beside it can take up space.
+      expect(container.children).toHaveLength(1);
+
+      fireEvent.load(img);
+
+      expect(screen.getByRole("img")).toBe(img);
+      expect(img.className).toBe("card");
+      expect(img.style.cssText).toBe("width: 300px; height: 200px;");
+      expect(offeredUrls()).toEqual([avif, webp, jpeg, jpeg]);
+      expect(onLoad).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { mode: "by default", props: {}, shimmers: true },
+      { mode: "with eagerLoad", props: { eagerLoad: true }, shimmers: false },
+    ])(
+      "offers WebP after AVIF fails, without telling the caller, $mode",
+      async ({ props, shimmers }) => {
+        const onError = vi.fn();
+        render(<Pixel {...photo} {...props} onError={onError} />);
+        await screen.findByRole("img");
+
+        reportError(avif);
+
+        expect(offeredUrls()).toEqual([webp, jpeg, jpeg]);
+        expect(
+          screen.getByRole("img").classList.contains("pixel-serve-skeleton"),
+        ).toBe(shimmers);
+        expect(onError).not.toHaveBeenCalled();
+      },
+    );
+
+    it("ignores a second error of a format that already failed", async () => {
+      const onError = vi.fn();
+      render(<Pixel {...photo} onError={onError} />);
+      await screen.findByRole("img");
+
+      reportError(avif);
+      reportError(avif);
+
+      expect(offeredUrls()).toEqual([webp, jpeg, jpeg]);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("shows the placeholder and calls onError once when the last format fails, then onLoad for the placeholder", async () => {
+      const events: string[] = [];
+      const onError = vi.fn(() => events.push("error"));
+      const { container } = render(
+        <Pixel
+          {...photo}
+          onLoad={() => events.push("load")}
+          onError={onError}
+        />,
+      );
+      await screen.findByRole("img");
+
+      reportError(avif);
+      reportError(webp);
+      expect(offeredUrls()).toEqual([jpeg]);
+      expect(onError).not.toHaveBeenCalled();
+
+      reportError(jpeg);
+
+      expect(offeredUrls()).toEqual([noimageJpg]);
+      expect(container.querySelector(".pixel-serve-skeleton")).toBeNull();
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "error" }),
+      );
+
+      // The placeholder is an image like any other.
+      fireEvent.load(screen.getByRole("img"));
+
+      expect(events).toEqual(["error", "load"]);
+    });
+
+    it("does not go back to formats the browser skipped when the last one fails", async () => {
+      const onError = vi.fn();
+      render(<Pixel {...photo} onError={onError} />);
+      await screen.findByRole("img");
+
+      // A browser without AVIF and WebP starts with the last source.
+      reportError(jpeg);
+
+      expect(offeredUrls()).toEqual([noimageJpg]);
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    it("shimmers again and offers every format again for a new src", async () => {
+      const { rerender } = render(<Pixel {...photo} />);
+      const first = await screen.findByRole("img");
+      reportError(avif);
+      fireEvent.load(first);
+      expect(first).not.toHaveClass("pixel-serve-skeleton");
+
+      rerender(<Pixel {...photo} src="/next.jpg" />);
+
+      const urls = buildPixelSources({ ...photo, src: "/next.jpg" }).map(
+        ({ src }) => src,
+      );
+      expect(offeredUrls()).toEqual([...urls, urls[2]]);
+      const next = screen.getByRole("img");
+      expect(next).toHaveClass("pixel-serve-skeleton");
+      // A late event of the previous image has nothing left to change.
+      expect(next).not.toBe(first);
+      expect(first).not.toBeInTheDocument();
+    });
+
+    // `src` has its own test above. A prop missing from the dependencies of the
+    // sources would leave the old image in place, for example another user's.
+    it.each<Partial<PixelProps>>([
+      { width: 301 },
+      { height: 201 },
+      { quality: 90 },
+      { userId: "bob" },
+      { backendUrl: "/other" },
+      { folder: "public" },
+      { type: "avatar" },
+      { direct: true },
+      { avif: false },
+      { webp: false },
+      { mimeType: "png" },
+      { fallbackSrc: "/instead.jpg" },
+    ])("requests the new URLs when a prop changes to %o", (change) => {
+      const before = {
+        ...photo,
+        quality: 80,
+        userId: "alice",
+        folder: "private",
+      } as const;
+      const { rerender } = render(<Pixel {...before} />);
+      const first = screen.getByRole("img");
+      const oldUrls = offeredUrls();
+      fireEvent.load(first);
+
+      rerender(<Pixel {...before} {...change} />);
+
+      const { fallbackSrc, ...after } = { ...before, ...change };
+      const urls = buildPixelSources({
+        ...after,
+        src: fallbackSrc ?? after.src,
+      }).map(({ src }) => src);
+      const img = screen.getByRole("img");
+      expect(offeredUrls()).toEqual(
+        urls.length === 1 ? urls : [...urls, urls[urls.length - 1]],
+      );
+      expect(offeredUrls()).not.toEqual(oldUrls);
+      expect(img).not.toBe(first);
+      expect(img).toHaveClass("pixel-serve-skeleton");
+    });
+
+    it.each([
+      {
+        change: "src changes behind a constant fallbackSrc",
+        before: { src: "/a.jpg", fallbackSrc: "/same.jpg" },
+        after: { src: "/b.jpg", fallbackSrc: "/same.jpg" },
+      },
+      {
+        change: "quality changes in direct mode",
+        before: { src: "/raw.jpg", direct: true, quality: 50 },
+        after: { src: "/raw.jpg", direct: true, quality: 90 },
+      },
+    ])(
+      "keeps the loaded image when no URL changes: $change",
+      async ({ before, after }) => {
+        const { container, rerender } = render(
+          <Pixel {...before} width={300} height={200} />,
+        );
+        const img = await screen.findByRole("img");
+        fireEvent.load(img);
+        const urls = offeredUrls();
+
+        rerender(<Pixel {...after} width={300} height={200} />);
+
+        expect(offeredUrls()).toEqual(urls);
+        expect(container.querySelector(".pixel-serve-skeleton")).toBeNull();
+        expect(screen.getByRole("img")).toBe(img);
+        expect(img.style.width).toBe("300px");
+      },
+    );
+
+    // React 19 leaves an empty `src` out, so the browser reports nothing at all.
+    it.each([
+      { name: "an empty", src: "" },
+      { name: "a missing", src: undefined as unknown as string },
+    ])(
+      "shows the placeholder at once for $name direct src",
+      async ({ src }) => {
+        const onError = vi.fn();
+        const { container } = render(
+          <Pixel src={src} direct type="avatar" onError={onError} />,
+        );
+        await screen.findByRole("img");
+
+        expect(offeredUrls()).toEqual([noavatarPng]);
+        expect(container.querySelector(".pixel-serve-skeleton")).toBeNull();
+        expect(onError).not.toHaveBeenCalled();
+      },
+    );
+
+    it("lets a caller's srcSet load when the direct src is missing", async () => {
+      const missing = undefined as unknown as string;
+      render(<Pixel src={missing} direct srcSet="/photo-2x.jpg 2x" />);
+
+      const img = await screen.findByRole("img");
+      expect(img).toHaveAttribute("srcset", "/photo-2x.jpg 2x");
+      expect(img).not.toHaveAttribute("src");
+      expect(img).toHaveClass("pixel-serve-skeleton");
+    });
+
+    it("injects the skeleton styles when loader is switched on during loading", () => {
+      document.getElementById("pixel-serve-skeleton-style")?.remove();
+      const { rerender } = render(<Pixel {...photo} loader={false} />);
+      expect(document.getElementById("pixel-serve-skeleton-style")).toBeNull();
+
+      rerender(<Pixel {...photo} loader />);
+
+      const img = screen.getByRole("img");
+      expect(img).toHaveClass("pixel-serve-skeleton");
+      expect(getComputedStyle(img).animation).toContain("pixelServeShimmer");
+    });
+
+    it("keeps a caller's minimum size from CSS while loading", () => {
+      const { container } = render(
+        <>
+          <style>{".hero { min-width: 250px; min-height: 120px; }"}</style>
+          <Pixel src="/photo.jpg" className="hero" />
+        </>,
+      );
+      const img = container.querySelector("img") as HTMLImageElement;
+      expect(img).toHaveClass("pixel-serve-skeleton");
+      expect(getComputedStyle(img).minWidth).toBe("250px");
+      expect(getComputedStyle(img).minHeight).toBe("120px");
+    });
+
+    it("keeps a caller's corner radius from an earlier stylesheet while loading", () => {
+      document.getElementById("pixel-serve-skeleton-style")?.remove();
+      const sheet = document.createElement("style");
+      sheet.textContent = ".rounded { border-radius: 24px; }";
+      document.head.append(sheet);
+      try {
+        render(<Pixel {...photo} type="avatar" className="rounded" />);
+        const img = screen.getByRole("img");
+        expect(img).toHaveClass("pixel-serve-skeleton", "rounded");
+        expect(getComputedStyle(img).borderRadius).toBe("24px");
+        expect(getComputedStyle(img).animation).toContain("pixelServeShimmer");
+      } finally {
+        sheet.remove();
+      }
+    });
+
+    it("tries again when the caller replaces a srcSet that failed", async () => {
+      const { rerender } = render(
+        <Pixel src="/photo.jpg" direct srcSet="/broken.jpg 2x" />,
+      );
+      await screen.findByRole("img");
+      reportError("/broken.jpg");
+      expect(offeredUrls()).toEqual([noimageJpg]);
+      // It would win over the placeholder.
+      expect(screen.getByRole("img")).not.toHaveAttribute("srcset");
+
+      rerender(<Pixel src="/photo.jpg" direct srcSet="/repaired.jpg 2x" />);
+
+      const img = screen.getByRole("img");
+      expect(img).toHaveAttribute("srcset", "/repaired.jpg 2x");
+      expect(img).toHaveAttribute("src", "/photo.jpg");
+      expect(img).toHaveClass("pixel-serve-skeleton");
+    });
+  });
+
+  // React writes `src` before it puts the <img> into its <picture>. WebKit starts
+  // that download at once, on top of the format it picks afterwards
+  // (https://bugs.webkit.org/show_bug.cgi?id=190031), but a lazy image waits.
+  describe("eager images", () => {
+    it.each(reactModes)(
+      "stay lazy until they are inside their <picture>, also after a new src, $mode",
+      ({ Mode }) => {
+        const writes = watchImgWrites();
+        const pixel = (src: string): ReactElement => (
+          <Mode>
+            <Pixel {...photo} src={src} srcSet="/2x.jpg 2x" lazy={false} />
+          </Mode>
+        );
+        const expectWaited = (): void => {
+          const early = writes
+            .splice(0)
+            .filter(
+              ({ name, inPicture }) => !inPicture && /^src(set)?$/.test(name),
+            )
+            .map(({ name, loading }) => `${name} while ${loading}`);
+          expect(early.sort()).toEqual(["src while lazy", "srcset while lazy"]);
+          const img = screen.getByRole("img");
+          expect(img.closest("picture")).not.toBeNull();
+          expect(img).toHaveAttribute("loading", "eager");
+        };
+
+        const { rerender } = render(pixel("/photo.jpg"));
+        expectWaited();
+
+        rerender(pixel("/other.jpg"));
+        expectWaited();
+      },
+    );
+
+    it.each([
+      { source: "a single format", props: { avif: false, webp: false } },
+      { source: "a direct src", props: { direct: true } },
+    ])("with $source are eager from the start", ({ props }) => {
+      const writes = watchImgWrites();
+      render(<Pixel {...photo} {...props} lazy={false} />);
+
+      const atSrc = writes.filter(({ name }) => name === "src");
+      expect(atSrc.map(({ loading }) => loading)).toEqual(["eager"]);
+      expect(writes.filter(({ value }) => value === "lazy")).toEqual([]);
+    });
+
+    it("are eager in the server HTML, and hydration leaves that alone", () => {
+      const element = <Pixel {...photo} lazy={false} />;
+      expect(renderOnServer(element)).toContain('loading="eager"');
+
+      const writes = watchImgWrites();
+      const serverImg = hydrate(element);
+
+      expect(writes.filter(({ name }) => name === "loading")).toEqual([]);
+      expect(screen.getByRole("img")).toBe(serverImg);
+      expect(serverImg).toHaveAttribute("loading", "eager");
+    });
+
+    it("follow a later change of lazy on the same <img>", () => {
+      const { rerender } = render(<Pixel {...photo} />);
+      const img = screen.getByRole("img");
+      expect(img).toHaveAttribute("loading", "lazy");
+
+      rerender(<Pixel {...photo} lazy={false} />);
+      expect(img).toHaveAttribute("loading", "eager");
+
+      rerender(<Pixel {...photo} lazy />);
+      expect(img).toHaveAttribute("loading", "lazy");
+      expect(screen.getByRole("img")).toBe(img);
+    });
+  });
+
+  describe("server rendering and hydration", () => {
+    it("puts every source and the skeleton class into the server HTML, without a window or a document", () => {
+      const container = document.createElement("div");
+      container.innerHTML = renderOnServer(
+        <Pixel {...photo} className="card" />,
+      );
+      document.body.append(container);
+      onTestFinished(() => container.remove());
+
+      // The browser starts loading from this HTML, before any script runs.
+      expect(offeredUrls()).toEqual([avif, webp, jpeg, jpeg]);
+      const img = screen.getByRole("img");
+      expect(img).toHaveClass("pixel-serve-skeleton", "card");
+      expect(img).toHaveAttribute("loading", "lazy");
+      expect(img).toHaveStyle({ width: "300px", height: "200px" });
+    });
+
+    // The image can settle before React attaches its handlers. Assigning `src`
+    // makes the browser report the result again. In StrictMode React 18.3 and
+    // 19.3 run mount effects twice while hydrating, 19.2 does not: only with the
+    // former does the second case show that a repeated effect asks once.
+    it.each(reactModes)(
+      "asks once for the result of an image that loaded before hydration, $mode",
+      ({ Mode }) => {
+        const assigned = watchSrc({ complete: true });
+        const onLoad = vi.fn();
+        const serverImg = hydrate(
+          <Mode>
+            <Pixel {...photo} onLoad={onLoad} />
+          </Mode>,
+        );
+
+        const img = screen.getByRole("img");
+        expect(img).toBe(serverImg);
+        expect(assigned.mock.calls).toEqual([[jpeg]]);
+        expect(assigned.mock.contexts[0]).toBe(img);
+        expect(offeredUrls()).toEqual([avif, webp, jpeg, jpeg]);
+        // Only the browser's answer ends the skeleton and reaches the caller.
+        expect(img).toHaveClass("pixel-serve-skeleton");
+        expect(onLoad).not.toHaveBeenCalled();
+
+        fireEvent.load(img);
+
+        expect(onLoad).toHaveBeenCalledTimes(1);
+        expect(img).not.toHaveClass("pixel-serve-skeleton");
+        expect(assigned).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    // An empty `src` is no source of its own, but assigning it makes the browser
+    // go through the caller's `srcSet` again.
+    it("asks once for the result of an image that has only a srcSet", () => {
+      const assigned = watchSrc({ complete: true });
+      const missing = undefined as unknown as string;
+      hydrate(<Pixel src={missing} direct srcSet="/photo-2x.jpg 2x" />);
+
+      const img = screen.getByRole("img");
+      expect(assigned.mock.calls).toEqual([[""]]);
+      expect(img).toHaveAttribute("srcset", "/photo-2x.jpg 2x");
+      expect(img).toHaveClass("pixel-serve-skeleton");
+
+      fireEvent.load(img);
+
+      expect(img).not.toHaveClass("pixel-serve-skeleton");
+    });
+
+    it("offers the next format when one failed before hydration", () => {
+      const assigned = watchSrc({ complete: true });
+      const onError = vi.fn();
+      hydrate(<Pixel {...photo} onError={onError} />);
+      expect(assigned).toHaveBeenCalledTimes(1);
+
+      reportError(avif);
+
+      expect(offeredUrls()).toEqual([webp, jpeg, jpeg]);
+      expect(onError).not.toHaveBeenCalled();
+      expect(assigned).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves a server-rendered image alone while it is still loading", () => {
+      const assigned = watchSrc({ complete: false });
+      const onLoad = vi.fn();
+      hydrate(<Pixel {...photo} onLoad={onLoad} />);
+
+      fireEvent.load(screen.getByRole("img"));
+
+      // A second request would start the download again.
+      expect(assigned).not.toHaveBeenCalled();
+      expect(onLoad).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { result: "load", offered: [avif, webp, jpeg, jpeg], loads: 1 },
+      { result: "error", offered: [webp, jpeg, jpeg], loads: 0 },
+    ])(
+      "does not ask again when the $result event arrives just before it would",
+      ({ result, offered, loads }) => {
+        const assigned = watchSrc({ complete: true });
+        vi.spyOn(
+          HTMLImageElement.prototype,
+          "currentSrc",
+          "get",
+        ).mockReturnValue(absolute(avif));
+        const onLoad = vi.fn();
+        const onError = vi.fn();
+        // Layout effects run after React attached the handlers, but before the
+        // effect in which the component looks at `complete`.
+        const SettlesDuringHydration = (): ReactElement => {
+          useLayoutEffect(() => {
+            screen.getByRole("img").dispatchEvent(new Event(result));
+          }, []);
+          return <Pixel {...photo} onLoad={onLoad} onError={onError} />;
+        };
+
+        hydrate(<SettlesDuringHydration />);
+
+        expect(assigned).not.toHaveBeenCalled();
+        expect(offeredUrls()).toEqual(offered);
+        expect(onLoad).toHaveBeenCalledTimes(loads);
+        // The next format is still to come.
+        expect(onError).not.toHaveBeenCalled();
+      },
+    );
+
+    // An image from the cache is complete at once, but its event is still to
+    // come. React assigns `src` itself when it creates an <img>, so a plain one
+    // shows how many assignments are not the component's.
+    it.each(reactModes)(
+      "never assigns src to an image created in the browser, even a cached one, $mode",
+      ({ Mode }) => {
+        const assigned = watchSrc({ complete: true });
+        const plain = render(
+          <Mode>
+            <img src={jpeg} alt="" />
+          </Mode>,
+        );
+        const byReact = [...assigned.mock.calls];
+        plain.unmount();
+        assigned.mockClear();
+
+        const onLoad = vi.fn();
+        render(
+          <Mode>
+            <Pixel {...photo} onLoad={onLoad} />
+          </Mode>,
+        );
+        expect(assigned.mock.calls).toEqual(byReact);
+        expect(onLoad).not.toHaveBeenCalled();
+
+        fireEvent.load(screen.getByRole("img"));
+
+        expect(onLoad).toHaveBeenCalledTimes(1);
+        expect(screen.getByRole("img")).not.toHaveClass("pixel-serve-skeleton");
+        expect(assigned.mock.calls).toEqual(byReact);
+      },
+    );
+  });
+
+  // React 19 passes `ref` as a prop. The public props type does not list it,
+  // hence the spread.
+  describe("ref", () => {
+    it("points an object at the current <img>, and at null after unmount", () => {
+      const ref = createRef<HTMLImageElement>();
+      const { unmount } = render(<Pixel {...photo} {...{ ref }} />);
+      const first = screen.getByRole("img");
+      expect(ref.current).toBe(first);
+
+      // The placeholder needs no <picture>, so it is a new element.
+      reportError(jpeg);
+      expect(screen.getByRole("img")).not.toBe(first);
+      expect(ref.current).toBe(screen.getByRole("img"));
+
+      unmount();
+      expect(ref.current).toBeNull();
+    });
+
+    it("calls a function once with the <img>, not on every render, and with null after unmount", () => {
+      const ref = vi.fn();
+      const { unmount } = render(<Pixel {...photo} {...{ ref }} />);
+      const img = screen.getByRole("img");
+      fireEvent.load(img);
+      expect(ref).toHaveBeenCalledTimes(1);
+      expect(ref.mock.calls[0][0]).toBe(img);
+
+      unmount();
+      expect(ref.mock.calls.slice(1)).toEqual([[null]]);
+    });
+
+    it("runs the cleanup a function returned instead of calling it with null", () => {
+      const cleanup = vi.fn();
+      const ref = vi.fn(() => cleanup);
+      const { unmount } = render(<Pixel {...photo} {...{ ref }} />);
+      const img = screen.getByRole("img");
+      fireEvent.load(img);
+      expect(ref.mock.calls).toEqual([[img]]);
+      expect(cleanup).not.toHaveBeenCalled();
+
+      unmount();
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(ref).toHaveBeenCalledTimes(1);
+    });
+
+    it("gives the caller the server's <img> and still asks for its result", () => {
+      const assigned = watchSrc({ complete: true });
+      const ref = createRef<HTMLImageElement>();
+      const serverImg = hydrate(<Pixel {...photo} {...{ ref }} />);
+      expect(ref.current).toBe(serverImg);
+      expect(assigned).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("failures and the placeholder", () => {
+    it.each([
+      {
+        failure: "an unparsable direct URL",
+        props: { src: "http://[bad", direct: true },
+        // Chrome and WebKit report it as written, Firefox an empty string.
+        failing: ["http://[bad"],
+      },
+      {
+        failure: "a failing srcSet",
+        props: { direct: true, srcSet: "/broken.jpg 800w", sizes: "50vw" },
+        failing: [absolute("/broken.jpg")],
+      },
+      {
+        // The browser reads it only once no <source> is left beside the <img>.
+        failure: "a srcSet that fails after AVIF and WebP",
+        props: { srcSet: "/broken.jpg 800w", sizes: "50vw" },
+        failing: [avif, webp, "/broken.jpg"].map(absolute),
+      },
+    ])(
+      "ends $failure in the placeholder and tells the caller once",
+      ({ props, failing }) => {
+        const currentSrc = vi.spyOn(
+          HTMLImageElement.prototype,
+          "currentSrc",
+          "get",
+        );
+        const onError = vi.fn();
+        const { container } = render(
+          <Pixel {...photo} {...props} onError={onError} />,
+        );
+        expect(screen.getByRole("img")).toHaveClass("pixel-serve-skeleton");
+
+        for (const url of failing) {
+          currentSrc.mockReturnValue(url);
+          fireEvent.error(screen.getByRole("img"));
+        }
+
+        expect(offeredUrls()).toEqual([noimageJpg]);
+        // The browser would choose from a remaining srcset, not the placeholder.
+        expect(screen.getByRole("img")).not.toHaveAttribute("srcset");
+        expect(screen.getByRole("img")).not.toHaveAttribute("sizes");
+        expect(container.querySelector(".pixel-serve-skeleton")).toBeNull();
+        expect(onError).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    // A content security policy without `img-src data:` blocks it, for example.
+    it.each([
+      {
+        shown: "after the source failed",
+        src: "/photo.jpg",
+        failing: ["/photo.jpg"],
+        errors: 1,
+      },
+      {
+        shown: "because there is no source",
+        src: "",
+        failing: [],
+        errors: 0,
+      },
+    ])(
+      "changes nothing when the placeholder itself fails, shown $shown",
+      ({ src, failing, errors }) => {
+        const onError = vi.fn();
+        const { container } = render(
+          <Pixel src={src} direct onError={onError} />,
+        );
+        failing.forEach(reportError);
+        expect(offeredUrls()).toEqual([noimageJpg]);
+        expect(onError).toHaveBeenCalledTimes(errors);
+        const placeholder = screen.getByRole("img");
+        const html = container.innerHTML;
+
+        reportError(noimageJpg);
+
+        expect(screen.getByRole("img")).toBe(placeholder);
+        expect(container.innerHTML).toBe(html);
+        expect(onError).toHaveBeenCalledTimes(errors);
+      },
+    );
+  });
+
+  describe("styles while loading", () => {
+    // Removing an inline `borderRadius` clears the single corners too, in every
+    // browser but not in jsdom, so the skeleton must never set one.
+    it("overrides only the text colour of the caller's inline style, and gives it back", () => {
+      render(
+        <Pixel
+          {...photo}
+          type="avatar"
+          style={{
+            borderTopLeftRadius: 12,
+            borderTopRightRadius: 8,
+            color: "red",
+          }}
+        />,
+      );
+      const img = screen.getByRole("img");
+      const rest =
+        "width: 300px; height: 200px; border-top-left-radius: 12px; border-top-right-radius: 8px;";
+      expect(img).toHaveClass("pixel-serve-skeleton");
+      expect(img.style.cssText).toBe(`${rest} color: transparent;`);
+
+      fireEvent.load(img);
+
+      expect(img).not.toHaveClass("pixel-serve-skeleton");
+      expect(img.style.cssText).toBe(`${rest} color: red;`);
+    });
+
+    it.each([
+      { result: "load", shown: [avif, webp, jpeg, jpeg] },
+      { result: "error", shown: [noimageJpg] },
+    ])(
+      "covers a background image with a skeleton until its $result event, in its final style all along",
+      ({ result, shown }) => {
+        // The background styles win over the caller's, other styles stay.
+        const style = {
+          opacity: 0.5,
+          objectFit: "contain",
+          objectPosition: "top",
+        } as const;
+        render(<Pixel {...photo} background style={style} />);
+        const img = screen.getByRole("img");
+        const skeleton = screen.getByRole("presentation", { hidden: true });
+        expect(skeleton).toHaveClass("pixel-serve-skeleton");
+        // The box of the image, which fills its parent whatever size it requests.
+        expect(skeleton).toHaveStyle({
+          position: "absolute",
+          width: "100%",
+          height: "100%",
+        });
+        // Behind the content like the image, but painted over it: later in the
+        // document on the same level.
+        const cover = skeleton.parentElement;
+        expect(cover).toHaveStyle({
+          position: "absolute",
+          width: "100%",
+          height: "100%",
+          zIndex: "-1",
+        });
+        expect(img.compareDocumentPosition(skeleton)).toBe(
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        );
+        // The separate skeleton shimmers, not the image.
+        expect(img).not.toHaveClass("pixel-serve-skeleton");
+        expect(img).toHaveStyle({
+          position: "absolute",
+          width: "100%",
+          height: "100%",
+          objectFit: "cover",
+          objectPosition: "center",
+          zIndex: "-1",
+          opacity: "0.5",
+        });
+        const { cssText } = img.style;
+
+        // The error of the last format: there is nothing left to try.
+        vi.spyOn(
+          HTMLImageElement.prototype,
+          "currentSrc",
+          "get",
+        ).mockReturnValue(absolute(jpeg));
+        fireEvent(img, new Event(result));
+
+        expect(offeredUrls()).toEqual(shown);
+        expect(screen.getByRole("img").style.cssText).toBe(cssText);
+        expect(cover).not.toBeInTheDocument();
+      },
+    );
+
+    it("covers the whole parent with a round skeleton for a background avatar without a size", () => {
+      render(<Pixel src="/photo.jpg" background type="avatar" />);
+      expect(screen.getByRole("presentation", { hidden: true })).toHaveStyle({
+        position: "absolute",
+        width: "100%",
+        height: "100%",
+        borderRadius: "50%",
+      });
+    });
+
+    it.each([
+      { props: { loader: false } },
+      { props: { eagerLoad: true } },
+      { props: { loader: false, background: true } },
+      { props: { eagerLoad: true, background: true } },
+    ])(
+      "offers every format without a skeleton or its stylesheet: $props",
+      ({ props }) => {
+        document.getElementById("pixel-serve-skeleton-style")?.remove();
+        const { container } = render(<Pixel {...photo} {...props} />);
+
+        expect(offeredUrls()).toEqual([avif, webp, jpeg, jpeg]);
+        expect(container.querySelector(".pixel-serve-skeleton")).toBeNull();
+        expect(
+          document.getElementById("pixel-serve-skeleton-style"),
+        ).toBeNull();
+        // The alt text is hidden only while the image is its own skeleton.
+        expect(screen.getByRole("img").style.color).toBe("");
+      },
+    );
   });
 });
 
