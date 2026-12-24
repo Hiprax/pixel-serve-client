@@ -68,8 +68,8 @@ shortened — please flag this in the initial report.
   `dist/` artifacts.
 - The `<Pixel>` component, the `<Skeleton>` component, and the exported
   helpers (`buildPixelUrl`, `buildPixelSources`, `getMimeType`).
-- The bundled fallback images in `src/assets/` (data URLs in the published
-  bundle).
+- The fallback images in `src/assets/`, published in `dist/assets/`. The JPG
+  and the PNG are also data URLs in the bundle.
 
 Common vulnerability classes that are explicitly in scope:
 
@@ -100,8 +100,9 @@ Common vulnerability classes that are explicitly in scope:
 - **Misuse of `direct` mode.** When the consumer passes `direct={true}` the
   component renders the supplied `src` verbatim into `<img>`. The consumer is
   responsible for the trustworthiness of that URL.
-- **Misuse of `fallbackSrc`.** Same contract as `direct` — supplied URLs are
-  rendered verbatim.
+- **Misuse of `fallbackSrc`.** It takes the place of `src`: it is sent to the
+  backend, or rendered verbatim with `direct={true}`. The consumer is
+  responsible for the trustworthiness of that URL.
 - **Browser, OS, or React runtime vulnerabilities** that do not require a
   behavioral change in `pixel-serve-client` to mitigate.
 

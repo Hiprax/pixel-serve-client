@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { render } from "@testing-library/react";
-import Skeleton from "./Skeleton";
+import Skeleton, { ensureStyles, getSkeletonClassName } from "./Skeleton";
 
 describe("Skeleton", () => {
   beforeEach(() => {
@@ -144,5 +144,87 @@ describe("Skeleton", () => {
     ) as HTMLDivElement | null;
     expect(div).toBeInTheDocument();
     expect(document.getElementById("pixel-serve-skeleton-style")).toBeNull();
+  });
+
+  describe("styles for an element that is its own skeleton", () => {
+    it("names the base class alone, and adds the circle class for a circle", () => {
+      expect(getSkeletonClassName(false)).toBe("pixel-serve-skeleton");
+      expect(getSkeletonClassName(true)).toBe(
+        "pixel-serve-skeleton pixel-serve-skeleton-circle",
+      );
+    });
+
+    // Both rules have the same specificity, so the circle works only while its
+    // rule comes after the base rule.
+    it.each([
+      { shape: "rectangle", isCircle: false, radius: "4px" },
+      { shape: "circle", isCircle: true, radius: "50%" },
+    ])(
+      "rounds a $shape by $radius and lets it shimmer, by its class names alone",
+      ({ isCircle, radius }) => {
+        ensureStyles();
+        const { container } = render(
+          <img className={getSkeletonClassName(isCircle)} alt="" />,
+        );
+        const img = container.querySelector("img") as HTMLImageElement;
+        expect(getComputedStyle(img).borderRadius).toBe(radius);
+        expect(getComputedStyle(img).animation).toContain("pixelServeShimmer");
+      },
+    );
+
+    // If one of these is missing the skeleton stands still or is invisible, and
+    // nothing else reports it.
+    it("moves a gradient that is wider than its box with the animation it names", () => {
+      ensureStyles();
+      const tag = document.getElementById(
+        "pixel-serve-skeleton-style",
+      ) as HTMLStyleElement;
+      const css = tag.textContent ?? "";
+      const [, rule = ""] = css.split(".pixel-serve-skeleton {");
+      expect(rule).toMatch(/^\s*background: linear-gradient\(/);
+      // At 100% there is nothing left to move: a position in percent refers to
+      // the difference between the two sizes.
+      const [, size] = rule.match(/background-size: (\d+)% /) ?? [];
+      expect(Number(size)).toBeGreaterThan(100);
+
+      const [, used] = rule.match(/animation: (\w+) /) ?? [];
+      expect(used).toBeTruthy();
+      const [, frames = ""] = css.split(`@keyframes ${used} {`);
+      const [, from] =
+        frames.match(/^\s*0% { background-position: (.+?); }/) ?? [];
+      const [, to] =
+        frames.match(/^\s*100% { background-position: (.+?); }/m) ?? [];
+      expect(from).toBeTruthy();
+      expect(to).toBeTruthy();
+      expect(to).not.toBe(from);
+    });
+
+    // jsdom never applies this media query, so the rules are read instead.
+    it("stops the shimmer for users who prefer reduced motion, and changes nothing else", () => {
+      ensureStyles();
+      const tag = document.getElementById(
+        "pixel-serve-skeleton-style",
+      ) as HTMLStyleElement;
+      const rules = Array.from(tag.sheet?.cssRules ?? []);
+      const base = rules.findIndex(
+        (rule) =>
+          (rule as CSSStyleRule).selectorText === ".pixel-serve-skeleton",
+      );
+      const reduced = rules.findIndex(
+        (rule) =>
+          (rule as CSSMediaRule).conditionText ===
+          "(prefers-reduced-motion: reduce)",
+      );
+
+      // Same specificity again: before the base rule it would have no effect.
+      expect(base).not.toBe(-1);
+      expect(reduced).toBeGreaterThan(base);
+      expect(
+        Array.from((rules[reduced] as CSSMediaRule).cssRules, (rule) => [
+          (rule as CSSStyleRule).selectorText,
+          (rule as CSSStyleRule).style.cssText,
+        ]),
+      ).toEqual([[".pixel-serve-skeleton", "animation: none;"]]);
+    });
   });
 });

@@ -15,9 +15,10 @@
 - [ ] `npm run build` passes
 - [ ] `npm test` passes
 - [ ] `npm run lint` passes
+- [ ] `npm run format` passes
 - [ ] `npm run type-check` passes
-- [ ] `npm run check-types-pack` passes (if changing exports / types)
-- [ ] `CHANGELOG.md` updated under the in-progress version section
+- [ ] `npm run check-types-pack` passes
+- [ ] `CHANGELOG.md` updated under `[Unreleased]`
 - [ ] Tests added or updated where appropriate
 - [ ] Verified component renders correctly with both `<picture>` chain and fallback paths
 

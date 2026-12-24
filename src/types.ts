@@ -42,11 +42,11 @@ export type PixelProps = Omit<SrcGeneratorOptions, "format"> &
     mimeType?: PixelFormat;
     loader?: boolean;
     /**
-     * When true, skip the per-format preload chain and render `<picture>`
-     * directly with the constructed sources. The browser handles loading
-     * and the native `onError` handler triggers the bundled placeholder
-     * fallback. Tradeoff: format-by-format success detection is not
-     * available — only the final `<img>` failure produces a fallback.
+     * When true, show no skeleton while the image loads, whatever `loader`
+     * says. Loading and fallback work as without it: the browser picks a
+     * format, a failing one is replaced by the next, and the bundled
+     * placeholder appears when the last one fails. It does not change when
+     * the image is requested: that is `lazy` or `loading`.
      *
      * @default false
      */

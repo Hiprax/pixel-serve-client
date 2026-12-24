@@ -1,11 +1,15 @@
 import { defineConfig } from "tsup";
-import { copyFileSync, mkdirSync } from "fs";
+import { copyFileSync, mkdirSync, readFileSync } from "fs";
 import { join } from "path";
 
 export default defineConfig({
-  entry: ["./src/index.ts"],
+  // Two files: `client` holds the components and starts with "use client";
+  // `index` holds the helpers and imports the components from it. React server
+  // code can therefore render `<Pixel>` and call the helpers. With the directive
+  // on a single bundle, every helper would throw there.
+  entry: ["./src/index.ts", "./src/client.ts"],
   format: ["esm", "cjs"],
-  dts: true,
+  dts: { entry: "./src/index.ts" },
   clean: true,
   minify: true,
   sourcemap: true,
@@ -37,6 +41,19 @@ export default defineConfig({
   splitting: false,
   external: ["react"],
   shims: true,
+  esbuildPlugins: [
+    {
+      // Keeps `client` a file of its own instead of inlining it into `index`.
+      name: "client-boundary",
+      setup(build): void {
+        const extension = build.initialOptions.format === "esm" ? "mjs" : "js";
+        build.onResolve({ filter: /^\.\/client$/ }, () => ({
+          path: `./client.${extension}`,
+          external: true,
+        }));
+      },
+    },
+  ],
   loader: {
     ".avif": "dataurl",
     ".webp": "dataurl",
@@ -44,6 +61,27 @@ export default defineConfig({
     ".png": "dataurl",
   },
   async onSuccess() {
+    // A mistake here shows in a React server environment only, so it has to stop
+    // the build: a lost directive (a bundler pass such as `treeshake` can drop
+    // it) breaks the components, and one in `index`, or React in it, the helpers.
+    for (const extension of ["mjs", "js"]) {
+      const client = readFileSync(`dist/client.${extension}`, "utf8");
+      if (!/^(?:"use strict";)?"use client";/.test(client)) {
+        throw new Error(
+          `dist/client.${extension} does not start with "use client"`,
+        );
+      }
+      const index = readFileSync(`dist/index.${extension}`, "utf8");
+      if (
+        !index.includes(`"./client.${extension}"`) ||
+        /"use client"|"react(?:[-/][^"]*)?"/.test(index)
+      ) {
+        throw new Error(
+          `dist/index.${extension} has to import "./client.${extension}" and must not contain "use client" or import React`,
+        );
+      }
+    }
+
     // Create assets directory if it doesn't exist
     mkdirSync("dist/assets", { recursive: true });
 
